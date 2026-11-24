@@ -41,7 +41,8 @@ impl Panel {
     }
 }
 
-pub const PANEL_WIDTH: f32 = 380.;
+/// Most rows the Keys panel builds (per frame) for very large files.
+const KEYS_LIMIT: usize = 20_000;
 
 pub fn render_panel(
     ws: &Workspace,
@@ -81,7 +82,8 @@ pub fn render_panel(
     };
 
     v_flex()
-        .w(px(PANEL_WIDTH))
+        .relative()
+        .w(px(ws.settings.panel_width))
         .h_full()
         .flex_shrink_0()
         .border_l_1()
@@ -90,6 +92,16 @@ pub fn render_panel(
         .text_color(theme.sidebar_foreground)
         .child(header)
         .child(div().flex_1().min_h_0().child(body))
+        .child(
+            gpui_kit::component::resizable::resize_handle::<_, crate::extras::ResizePanel>(
+                "panel-edge",
+                Axis::Horizontal,
+            )
+            .inside(gpui_kit::component::resizable::HandleEdge::Leading)
+            .on_drag(crate::extras::ResizePanel, |drag, _, _, cx| {
+                cx.new(|_| drag.clone())
+            }),
+        )
         .into_any_element()
 }
 
@@ -138,11 +150,7 @@ fn render_health(ws: &Workspace, cx: &mut Context<Workspace>) -> AnyElement {
         )
         .into_any_element();
     };
-    let kind = if doc.kind == FileKind::Json {
-        "JSON"
-    } else {
-        "XML"
-    };
+    let kind = doc.kind.label();
     let (title, color) = if report.errors() > 0 {
         (
             format!("{} error(s): this file will not load", report.errors()),
@@ -306,7 +314,19 @@ fn render_keys(ws: &Workspace, _window: &mut Window, cx: &mut Context<Workspace>
             });
         }
     } else {
-        for e in &doc.entries {
+        // Huge files: filter first and stop at a sane number of rows; this
+        // runs every frame while the panel is open.
+        let matches = |p: &str, v: &str| {
+            filter.is_empty()
+                || p.to_lowercase().contains(&filter)
+                || v.to_lowercase().contains(&filter)
+        };
+        for e in doc
+            .entries
+            .iter()
+            .filter(|e| matches(&e.path, &e.value))
+            .take(KEYS_LIMIT)
+        {
             rows.push(KeyRow {
                 path: e.path.clone(),
                 value: e.value.clone(),
@@ -324,6 +344,8 @@ fn render_keys(ws: &Workspace, _window: &mut Window, cx: &mut Context<Workspace>
             || r.path.to_lowercase().contains(&filter)
             || r.value.to_lowercase().contains(&filter)
     });
+    let truncated =
+        !ws.keys_effective && doc.entries.len() > KEYS_LIMIT && rows.len() == KEYS_LIMIT;
     let count = rows.len();
     let env_all = rows
         .iter()
@@ -537,7 +559,7 @@ fn render_keys(ws: &Workspace, _window: &mut Window, cx: &mut Context<Workspace>
                     h_flex()
                         .gap_1()
                         .items_center()
-                        .child(div().text_xs().text_color(theme.muted_foreground).child(format!("{count} keys")))
+                        .child(div().text_xs().text_color(theme.muted_foreground).child(if truncated { format!("first {count} keys (filter to narrow)") } else { format!("{count} keys") }))
                         .child(div().flex_1())
                         .child(
                             Button::new("mask")

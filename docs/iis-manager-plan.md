@@ -1,0 +1,114 @@
+# IIS Manager add-on — plan
+
+Status: proposal, not built yet.
+
+## Goal
+
+From inside NotePad Pro, on the IIS server itself:
+
+- See every **application pool** with its state (Started / Stopped / Unknown), .NET
+  runtime, pipeline mode and identity.
+- See which **sites and applications** each pool runs, with bindings and physical
+  path.
+- **Start / stop / recycle** a pool; **start / stop** a site.
+- **Open** a site's folder in the sidebar, its `web.config` / `appsettings*.json` in
+  tabs, its logs folder, or its URL in the browser; **track** the folder in one click.
+- Keep the app's existing safety style: show the impact before acting, mark
+  production, never act on anything silently.
+
+Out of scope for the first version: remote servers, creating/deleting pools or
+sites, editing bindings or certificates.
+
+## Where the data comes from
+
+| Option | Speed | Needs | Verdict |
+|---|---|---|---|
+| `%windir%\system32\inetsrv\appcmd.exe list … /xml` | ~50–150 ms | IIS installed (always there with IIS) | **Use** |
+| PowerShell `IISAdministration` / `WebAdministration` | 1–2 s per call (PowerShell start) | PowerShell modules | Fallback only |
+| `Microsoft.Web.Administration` (.NET) | fast | .NET runtime + interop | No: heavy dependency |
+| Read `applicationHost.config` directly | instant | read access (admin) | Config only, **no runtime state** |
+
+Commands:
+
+```
+appcmd list apppool /xml          name, state, runtime, pipeline
+appcmd list apppool /config /xml  + processModel identity, recycling
+appcmd list site /xml             id, name, state, bindings
+appcmd list app /xml              path, site, app pool, physical path (via vdir)
+appcmd list vdir /xml             physical paths
+appcmd list wp /xml               worker processes (PID per pool) — optional
+appcmd start|stop|recycle apppool /apppool.name:"X"
+appcmd start|stop site /site.name:"X"
+```
+
+The XML is parsed with the existing `np-formats` XML code, so parsing is
+unit-testable on any OS from captured fixtures.
+
+## Elevation
+
+Listing works for administrators; starting, stopping and recycling need an
+elevated process.
+
+- Detect elevation at startup (`IsUserAnAdmin` / token query).
+- When not elevated, actions show **"Restart NotePad Pro as administrator"**
+  (relaunch via `ShellExecute` with `runas`, reopening the current tabs), rather
+  than failing.
+
+## Architecture
+
+```
+crates/np-iis-manager   (new, UI-free)
+  model.rs      AppPool, Site, App, Binding, WorkerProcess, State
+  parse.rs      appcmd /xml → model   (tested with fixtures, any OS)
+  join.rs       pool ↔ apps ↔ sites ↔ physical paths; folder → pool lookup
+  command.rs    the appcmd argument lists for each action (tested)
+  run.rs        Windows only: run appcmd, timeouts, error text → message
+app/src/iis_ui.rs
+  IIS panel gets two tabs: "Pools & sites" (new) and "Log folders" (today's check)
+```
+
+The existing `np-iis` (log folders, icacls, identity) stays as is and is
+reused: each pool row can show "logs writable ✓ / ✗" for its apps.
+
+## UI sketch
+
+```
+IIS — 4 pools · 6 sites                     [Refresh]  auto-refresh 5 s
+─────────────────────────────────────────────────────────────────────
+● ApiPool          Started   v4.0 · Integrated · IIS AppPool\ApiPool
+    Default Web Site/api    C:\inetpub\api          ● Production
+        [Open folder] [web.config] [appsettings] [Logs] [Browse] [Track]
+  [Recycle] [Stop]
+○ ReportsPool      Stopped   No managed code · SpecificUser CORP\svc
+    Reports                 D:\sites\reports
+  [Start]
+```
+
+- Green / grey dot for state; red label for production folders.
+- Recycle / Stop ask first, naming every app affected:
+  *"Recycle ApiPool? This restarts: Default Web Site/api, Default Web Site/admin."*
+- A pool in a failed state (stopped by Rapid-Fail Protection) is highlighted with
+  a hint to check the stdout log folder (links to the existing log check).
+
+## Milestones
+
+1. **Read-only list** (pools, sites, apps, state, paths) + open folder / files.
+   Unit tests from fixture XML.
+2. **Actions**: start / stop / recycle with confirmation and elevation handling.
+3. **Integration**: environment labels, track folder, per-app log-folder check,
+   jump from an open `web.config` to its pool.
+4. *Optional*: worker processes (PID, memory), recent errors for the pool from the
+   Windows event log.
+
+## What I need from you
+
+- Run these once on a real IIS server and send the files (they contain no
+  secrets, but check before sending): they become the test fixtures.
+  ```
+  %windir%\system32\inetsrv\appcmd list apppool /config /xml > pools.xml
+  %windir%\system32\inetsrv\appcmd list site /xml > sites.xml
+  %windir%\system32\inetsrv\appcmd list app /xml > apps.xml
+  %windir%\system32\inetsrv\appcmd list vdir /xml > vdirs.xml
+  ```
+- Decide: local server only for v1 (recommended), or remote servers too (needs
+  WinRM / remote PowerShell and credentials — a bigger, separate piece)?

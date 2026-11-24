@@ -28,6 +28,10 @@ pub struct Document {
     /// The file changed on disk while this tab had unsaved edits.
     pub conflict_on_disk: bool,
     pub soft_wrap: bool,
+    /// The user picked the language; don't auto-detect any more.
+    pub language_locked: bool,
+    /// Our fold ranges (the editor's highlighter only knows `{ }`).
+    pub folds: Vec<(usize, usize)>,
     pub find_highlights: Option<RangeDecorationCollection>,
     pub analyze_task: Task<()>,
     pub _subscription: Option<Subscription>,
@@ -53,6 +57,8 @@ impl Document {
             entries: Vec::new(),
             conflict_on_disk: false,
             soft_wrap: false,
+            language_locked: false,
+            folds: Vec::new(),
             find_highlights: None,
             analyze_task: Task::ready(()),
             _subscription: None,
@@ -80,6 +86,8 @@ impl Document {
             entries: Vec::new(),
             conflict_on_disk: false,
             soft_wrap: false,
+            language_locked: false,
+            folds: Vec::new(),
             find_highlights: None,
             analyze_task: Task::ready(()),
             _subscription: None,
@@ -115,6 +123,14 @@ impl Document {
         let lang = np_core::highlight_language(self.path.as_deref(), self.kind);
         self.editor
             .update(cx, |state, cx| state.set_highlighter(lang, cx));
+    }
+
+    /// Use `syntax` (a highlighter name) and treat the text as `kind`.
+    pub fn set_language(&mut self, syntax: &'static str, kind: FileKind, cx: &mut App) {
+        self.kind = kind;
+        self.language_locked = true;
+        self.editor
+            .update(cx, |state, cx| state.set_highlighter(syntax, cx));
     }
 
     /// Mark the current editor text as what is on disk.
@@ -188,6 +204,16 @@ pub fn make_editor(
 /// Pure analysis, run off the UI thread. For an environment file such as
 /// `appsettings.Production.json` the base file is read from disk too, to point
 /// out keys that exist only in the override (often a typo).
+/// Line ranges the editor can fold: objects/arrays, elements, YAML blocks.
+pub fn fold_ranges(kind: FileKind, text: &str) -> Vec<(usize, usize)> {
+    match kind {
+        FileKind::Json => np_formats::json::fold_ranges(text),
+        FileKind::Xml => np_formats::xml::fold_ranges(text),
+        FileKind::Yaml => np_formats::yaml::fold_ranges(text),
+        FileKind::Other => Vec::new(),
+    }
+}
+
 pub fn analyze(kind: FileKind, text: &str, path: Option<&Path>) -> (Option<Report>, Vec<Entry>) {
     match kind {
         FileKind::Json => {
@@ -205,6 +231,10 @@ pub fn analyze(kind: FileKind, text: &str, path: Option<&Path>) -> (Option<Repor
         FileKind::Xml => (
             Some(np_formats::xml::check(text)),
             np_formats::xml::flatten(text).unwrap_or_default(),
+        ),
+        FileKind::Yaml => (
+            Some(np_formats::yaml::check(text)),
+            np_formats::yaml::flatten(text).unwrap_or_default(),
         ),
         FileKind::Other => (None, Vec::new()),
     }

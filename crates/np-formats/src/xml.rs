@@ -631,6 +631,40 @@ fn escape_attr(v: &str) -> String {
         .replace('"', "&quot;")
 }
 
+/// Line ranges of elements (and comments) spanning several lines.
+pub fn fold_ranges(src: &str) -> Vec<(usize, usize)> {
+    let index = LineIndex::new(src);
+    let mut reader = Reader::from_str(src);
+    reader.config_mut().trim_text(false);
+    let mut stack: Vec<usize> = Vec::new();
+    let mut out = Vec::new();
+    loop {
+        let start = reader.buffer_position() as usize;
+        match reader.read_event() {
+            Ok(Event::Start(_)) => stack.push(start),
+            Ok(Event::End(_)) => {
+                if let Some(s) = stack.pop() {
+                    let end = reader.buffer_position() as usize;
+                    let (a, b) = (index.line(s), index.line(end.saturating_sub(1)));
+                    if b > a {
+                        out.push((a, b));
+                    }
+                }
+            }
+            Ok(Event::Comment(_)) | Ok(Event::CData(_)) => {
+                let end = reader.buffer_position() as usize;
+                let (a, b) = (index.line(start), index.line(end.saturating_sub(1)));
+                if b > a {
+                    out.push((a, b));
+                }
+            }
+            Ok(Event::Eof) | Err(_) => break,
+            _ => {}
+        }
+    }
+    out
+}
+
 /// Top-level sections: the root's child element paths, in order.
 pub fn sections(src: &str) -> Vec<String> {
     let Ok((_, elements)) = flatten_with_elements(src) else {
@@ -859,6 +893,13 @@ mod tests {
                 "configuration/system.webServer"
             ]
         );
+    }
+
+    #[test]
+    fn xml_folds() {
+        let f = fold_ranges(WEB_CONFIG);
+        assert!(f.contains(&(1, 18)), "{f:?}"); // <configuration>
+        assert!(f.contains(&(3, 6)), "{f:?}"); // <appSettings>
     }
 
     #[test]

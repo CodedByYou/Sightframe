@@ -98,7 +98,7 @@ impl CompareView {
         let list = |t: &str| match self.kind {
             FileKind::Json => np_formats::json::sections(t),
             FileKind::Xml => np_formats::xml::sections(t),
-            FileKind::Other => Vec::new(),
+            FileKind::Yaml | FileKind::Other => Vec::new(),
         };
         let mut sections = list(&self.left.text);
         for s in list(&self.right.text) {
@@ -174,6 +174,7 @@ impl CompareView {
         let structure = match self.kind {
             FileKind::Json => Some(Structure::Json),
             FileKind::Xml => Some(Structure::Xml),
+            FileKind::Yaml => Some(Structure::Yaml),
             FileKind::Other => None,
         };
         self.changes = None;
@@ -251,7 +252,9 @@ pub fn copy_value(kind: FileKind, from: &str, to: &str, path: &str) -> Result<St
                 .ok_or_else(|| format!("{path} is not on the source side"))?;
             np_formats::xml::set_value(to, path, &e.value)
         }
-        FileKind::Other => Err("Copying values works for JSON and XML".into()),
+        FileKind::Yaml | FileKind::Other => {
+            Err("Copying values works for JSON and XML (YAML is compared, not edited)".into())
+        }
     }
 }
 

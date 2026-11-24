@@ -275,6 +275,8 @@ impl<'a> Parser<'a> {
     fn object(&mut self) -> Result<Node, SyntaxError> {
         let open = self.expect(Tok::LBrace, "`{`")?;
         let mut members: Vec<Member> = Vec::new();
+        // Lowercased key → member index, for duplicate detection in O(1).
+        let mut seen: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
         loop {
             if let Some(t) = self.peek()
                 && t.kind == Tok::RBrace
@@ -288,7 +290,7 @@ impl<'a> Parser<'a> {
             }
             let key_tok = self.expect(Tok::Str, "a property name in double quotes or `}`")?;
             let key = unquote(&self.src[key_tok.span.clone()]);
-            if let Some(prev) = members.iter().find(|m| m.key.eq_ignore_ascii_case(&key)) {
+            if let Some(prev) = seen.get(&key.to_lowercase()).map(|&i| &members[i]) {
                 let (line, _) = LineIndex::new(self.src).position(prev.key_span.start);
                 let msg = if prev.key == key {
                     format!(
@@ -307,6 +309,7 @@ impl<'a> Parser<'a> {
             }
             self.expect(Tok::Colon, "`:` after the property name")?;
             let value = self.value()?;
+            seen.entry(key.to_lowercase()).or_insert(members.len());
             members.push(Member {
                 key,
                 key_span: key_tok.span,
@@ -653,6 +656,121 @@ fn walk(node: &Node, path: String, src: &str, index: &LineIndex, out: &mut Vec<E
     }
 }
 
+/// Line ranges of objects and arrays that span several lines, for folding.
+pub fn fold_ranges(src: &str) -> Vec<(usize, usize)> {
+    let Ok((root, _)) = parse(src) else {
+        return Vec::new();
+    };
+    let index = LineIndex::new(src);
+    let mut out = Vec::new();
+    fn visit(n: &Node, index: &LineIndex, out: &mut Vec<(usize, usize)>) {
+        let (children, span): (Vec<&Node>, _) = match n {
+            Node::Object { members, span } => (members.iter().map(|m| &m.value).collect(), span),
+            Node::Array { items, span } => (items.iter().collect(), span),
+            Node::Scalar { .. } => return,
+        };
+        let (a, b) = (
+            index.line(span.start),
+            index.line(span.end.saturating_sub(1)),
+        );
+        if b > a {
+            out.push((a, b));
+        }
+        for c in children {
+            visit(c, index, out);
+        }
+    }
+    visit(&root, &index, &mut out);
+    out
+}
+
+/// The innermost object or array containing byte `offset`.
+pub fn container_at(src: &str, offset: usize) -> Option<Range<usize>> {
+    let (root, _) = parse(src).ok()?;
+    let mut best: Option<Range<usize>> = None;
+    fn visit(n: &Node, offset: usize, best: &mut Option<Range<usize>>) {
+        let (children, span): (Vec<&Node>, Range<usize>) = match n {
+            Node::Object { members, span } => {
+                (members.iter().map(|m| &m.value).collect(), span.clone())
+            }
+            Node::Array { items, span } => (items.iter().collect(), span.clone()),
+            Node::Scalar { .. } => return,
+        };
+        if span.start <= offset && offset < span.end {
+            *best = Some(span);
+            for c in children {
+                visit(c, offset, best);
+            }
+        }
+    }
+    visit(&root, offset, &mut best);
+    best
+}
+
+/// Spread the object/array at `offset` over several lines, indented to fit
+/// where it sits. Returns the new full text.
+pub fn expand_at(src: &str, offset: usize, indent: &str) -> Result<String, String> {
+    let span = container_at(src, offset).ok_or("Put the cursor inside an object or array")?;
+    let slice = &src[span.clone()];
+    let pretty = format(slice, indent).map_err(|i| i.message)?;
+    let line_start = src[..span.start].rfind('\n').map_or(0, |i| i + 1);
+    let base: String = src[line_start..span.start]
+        .chars()
+        .take_while(|c| c.is_whitespace())
+        .collect();
+    let body = pretty
+        .trim_end()
+        .split('\n')
+        .enumerate()
+        .map(|(i, l)| {
+            if i == 0 {
+                l.to_string()
+            } else {
+                format!("{base}{l}")
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    Ok(format!(
+        "{}{}{}",
+        &src[..span.start],
+        body,
+        &src[span.end..]
+    ))
+}
+
+/// Put the object/array at `offset` on one line: `{ "a": 1, "b": [1, 2] }`.
+/// Refuses when it contains comments (they would be lost).
+pub fn collapse_at(src: &str, offset: usize) -> Result<String, String> {
+    let span = container_at(src, offset).ok_or("Put the cursor inside an object or array")?;
+    let slice = &src[span.clone()];
+    let toks = lex(slice).map_err(|e| e.message)?;
+    if toks.iter().any(Token::is_comment) {
+        return Err("This block contains comments, which can't be kept on one line".into());
+    }
+    let mut out = String::with_capacity(slice.len());
+    for (i, t) in toks.iter().enumerate() {
+        let raw = &slice[t.span.clone()];
+        let next = toks.get(i + 1).map(|n| n.kind);
+        match t.kind {
+            Tok::LBrace if next == Some(Tok::RBrace) => out.push('{'),
+            Tok::LBrace => out.push_str("{ "),
+            Tok::RBrace if out.ends_with('{') => out.push('}'),
+            Tok::RBrace => {
+                if !out.ends_with(' ') {
+                    out.push(' ');
+                }
+                out.push('}');
+            }
+            Tok::Comma if matches!(next, Some(Tok::RBrace | Tok::RBracket)) => {}
+            Tok::Comma => out.push_str(", "),
+            Tok::Colon => out.push_str(": "),
+            _ => out.push_str(raw),
+        }
+    }
+    Ok(format!("{}{}{}", &src[..span.start], out, &src[span.end..]))
+}
+
 /// Find the node at a `:`-separated key path (keys compare
 /// case-insensitively, like .NET configuration).
 fn find<'n>(node: &'n Node, path: &str) -> Option<&'n Node> {
@@ -923,6 +1041,31 @@ mod tests {
         );
         let span = section_span(APPSETTINGS, "connectionstrings").unwrap();
         assert!(APPSETTINGS[span].starts_with('{'));
+    }
+
+    #[test]
+    fn expand_and_collapse_inline_objects() {
+        let src = "{\n  \"Serilog\": {\n    \"WriteTo\": [ { \"Name\": \"File\", \"Args\": { \"path\": \"x\" } } ]\n  }\n}\n";
+        let at = src.find("\"Name\"").unwrap();
+        let out = expand_at(src, at, "  ").unwrap();
+        assert!(out.contains("    \"WriteTo\": [ {\n      \"Name\": \"File\",\n      \"Args\": {\n        \"path\": \"x\"\n      }\n    } ]"), "{out}");
+        assert!(check(&out).is_healthy());
+        // And back.
+        let at = out.find("\"Name\"").unwrap();
+        let back = collapse_at(&out, at).unwrap();
+        assert!(
+            back.contains("[ { \"Name\": \"File\", \"Args\": { \"path\": \"x\" } } ]"),
+            "{back}"
+        );
+        assert_eq!(
+            collapse_at("{\n  // c\n  \"a\": 1\n}", 3)
+                .unwrap_err()
+                .contains("comments"),
+            true
+        );
+        assert_eq!(collapse_at("{ }", 1).unwrap(), "{}");
+        let folds = fold_ranges(&out);
+        assert!(folds.contains(&(0, 9)), "{folds:?}");
     }
 
     #[test]

@@ -6,7 +6,20 @@ use std::path::Path;
 pub enum FileKind {
     Json,
     Xml,
+    Yaml,
     Other,
+}
+
+impl FileKind {
+    /// Short label: "JSON", "XML", "YAML", "text".
+    pub fn label(self) -> &'static str {
+        match self {
+            FileKind::Json => "JSON",
+            FileKind::Xml => "XML",
+            FileKind::Yaml => "YAML",
+            FileKind::Other => "text",
+        }
+    }
 }
 
 /// Detect the structured kind of a file from its name, falling back to its
@@ -18,6 +31,7 @@ pub fn detect_kind(path: Option<&Path>, text: &str) -> FileKind {
     {
         match ext.as_str() {
             "json" | "jsonc" | "json5" | "webmanifest" => return FileKind::Json,
+            "yaml" | "yml" => return FileKind::Yaml,
             "xml" | "config" | "csproj" | "vbproj" | "fsproj" | "props" | "targets" | "nuspec"
             | "pubxml" | "resx" | "xaml" | "svg" | "xsd" | "xsl" | "xslt" | "manifest"
             | "settings" | "plist" | "wsdl" => return FileKind::Xml,
@@ -45,6 +59,7 @@ pub fn highlight_language(path: Option<&Path>, kind: FileKind) -> &'static str {
     match kind {
         FileKind::Json => return "json",
         FileKind::Xml => return "xml",
+        FileKind::Yaml => return "yaml",
         FileKind::Other => {}
     }
     match ext.as_str() {

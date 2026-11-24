@@ -230,6 +230,49 @@ pub fn scan(
     (out, new_cache)
 }
 
+/// Tracked-looking files under `root` (relative paths, sorted), without
+/// reading them. For listing a folder in the sidebar.
+pub fn list_files(root: &Path, rules: &Rules, limit: usize) -> Vec<String> {
+    // Also cap directory entries visited, so a huge tree (a drive root, a
+    // network share, a big wwwroot) can't take long.
+    const MAX_VISITS: usize = 50_000;
+    let mut visits = 0usize;
+    let mut out = Vec::new();
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let Ok(entries) = fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            visits += 1;
+            if visits > MAX_VISITS {
+                stack.clear();
+                break;
+            }
+            let Ok(ft) = entry.file_type() else { continue };
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if ft.is_dir() && !ft.is_symlink() {
+                if !rules.skips_dir(&name) {
+                    stack.push(entry.path());
+                }
+            } else if ft.is_file() && rules.tracks_file(&name) {
+                out.push(rel_path(root, &entry.path()));
+                if out.len() >= limit {
+                    out.sort();
+                    return out;
+                }
+            }
+        }
+    }
+    out.sort_by(|a, b| {
+        // Top-level files first, then by folder.
+        let da = a.matches('/').count();
+        let db = b.matches('/').count();
+        da.cmp(&db).then(a.to_lowercase().cmp(&b.to_lowercase()))
+    });
+    out
+}
+
 /// Differences going from `old` to `new` (path → sha maps), sorted by path.
 pub fn diff_maps(
     old: &BTreeMap<String, String>,

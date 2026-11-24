@@ -246,7 +246,10 @@ pub fn move_cursor_quietly(
     cx: &mut App,
 ) {
     let previous = window.focused(cx);
-    editor.update(cx, |s, cx| s.set_cursor_position(pos, window, cx));
+    editor.update(cx, |s, cx| {
+        s.unfold_at(pos, cx);
+        s.set_cursor_position(pos, window, cx)
+    });
     match previous {
         Some(handle) => handle.focus(window, cx),
         None => window.blur(cx),

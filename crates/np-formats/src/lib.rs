@@ -12,6 +12,7 @@
 pub mod json;
 pub mod layers;
 pub mod xml;
+pub mod yaml;
 
 mod lines;
 

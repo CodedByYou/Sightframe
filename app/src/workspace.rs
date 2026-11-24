@@ -9,7 +9,7 @@ use std::time::Duration;
 
 use gpui_kit::component::input::{InputEvent, InputState, Position};
 use gpui_kit::component::notification::Notification;
-use gpui_kit::component::{ActiveTheme as _, Theme, ThemeMode, WindowExt as _, h_flex, v_flex};
+use gpui_kit::component::{ActiveTheme as _, WindowExt as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use np_core::{FileKind, LineEnding, TextEncoding};
@@ -80,7 +80,14 @@ pub struct Workspace {
     pub(crate) track: Option<crate::track_ui::TrackView>,
     pub(crate) track_store: Option<PathBuf>,
     pub(crate) track_inputs: crate::track_ui::TrackInputs,
+    pub(crate) folders: Vec<crate::extras::FolderView>,
+    pub(crate) folders_scanning: bool,
+    /// Cached list of tracked folders (refreshed in the background).
+    pub(crate) tracked_roots: Vec<PathBuf>,
+    pub(crate) weak: WeakEntity<Workspace>,
     window_title: String,
+    issue_cursor: usize,
+    pub(crate) settings_dirty: bool,
     _subscriptions: Vec<Subscription>,
     _watcher: Task<()>,
     _os_opens: Task<()>,
@@ -177,7 +184,13 @@ impl Workspace {
                     .await;
                 // Tracked folder: notice added/changed/deleted files, wherever
                 // the change came from.
-                let _ = this.update(cx, |this, cx| this.refresh_track_status(cx));
+                let _ = this.update(cx, |this, cx| {
+                    this.refresh_track_status(cx);
+                    this.refresh_folders(cx);
+                    if std::mem::take(&mut this.settings_dirty) {
+                        this.settings.save();
+                    }
+                });
                 let Ok(list) = this.update(cx, |this, _| this.watch_list()) else {
                     break;
                 };
@@ -228,7 +241,11 @@ impl Workspace {
             }
         });
 
-        Self {
+        let mut this = Self {
+            weak: cx.entity().downgrade(),
+            folders: Vec::new(),
+            folders_scanning: false,
+            tracked_roots: Vec::new(),
             focus_handle: cx.focus_handle(),
             tabs: Vec::new(),
             active: 0,
@@ -256,10 +273,22 @@ impl Workspace {
             track_store: np_track::Tracker::default_store(),
             track_inputs,
             window_title: String::new(),
+            issue_cursor: 0,
+            settings_dirty: false,
             _subscriptions: subs,
             _watcher: watcher,
             _os_opens: os_opens,
-        }
+        };
+        this.restore_folders(cx);
+        crate::theme::apply(this.settings.theme.as_deref(), cx);
+        // Follow the system light/dark switch unless a theme was chosen.
+        let appearance = cx.observe_window_appearance(window, |this, _, cx| {
+            if this.settings.theme.is_none() {
+                crate::theme::apply(None, cx);
+            }
+        });
+        this._subscriptions.push(appearance);
+        this
     }
 
     // ----- lookup ----------------------------------------------------------------
@@ -338,6 +367,9 @@ impl Workspace {
     }
 
     fn snapshot(&self, path: &Path, bytes: &[u8], reason: Reason, label: Option<String>) {
+        if probe_mode() {
+            return;
+        }
         if let Some(store) = &self.history {
             let _ = store.snapshot(path, bytes, reason, label);
         }
@@ -370,7 +402,7 @@ impl Workspace {
     ) -> Option<u64> {
         let path = np_core::clean_path(&path);
         if path.is_dir() {
-            self.open_folder_for_iis(path, window, cx);
+            self.add_folder(path, cx);
             return None;
         }
         if let Some(id) = self.doc_by_path(&path).map(|d| d.id) {
@@ -392,6 +424,10 @@ impl Workspace {
                 {
                     self.tabs.clear();
                     self.active = 0;
+                }
+                if !probe_mode() {
+                    self.settings.remember_recent(&path);
+                    self.settings.save();
                 }
                 self.add_doc(doc, window, cx);
                 if mixed {
@@ -518,8 +554,11 @@ impl Workspace {
     fn on_doc_changed(&mut self, id: u64, cx: &mut Context<Self>) {
         if let Some(doc) = self.doc_mut(id) {
             doc.recompute_dirty(cx);
+            // Line numbers moved: our fold ranges are stale until the next
+            // analysis (the editor's own brace folding covers the gap).
+            doc.folds.clear();
             // Untitled tabs have no extension: pick JSON/XML from the content.
-            if doc.path.is_none() {
+            if doc.path.is_none() && !doc.language_locked {
                 let kind = {
                     let rope = doc.editor.read(cx).text();
                     let head = rope.slice(0..rope.len().min(256)).to_string();
@@ -552,14 +591,21 @@ impl Workspace {
             }) else {
                 return;
             };
-            let (report, entries) = cx
-                .background_spawn(async move { document::analyze(kind, &text, path.as_deref()) })
+            let (report, entries, folds) = cx
+                .background_spawn(async move {
+                    let (r, e) = document::analyze(kind, &text, path.as_deref());
+                    (r, e, document::fold_ranges(kind, &text))
+                })
                 .await;
             let _ = this.update(cx, |this, cx| {
                 if let Some(doc) = this.doc_mut(id) {
                     doc.report = report;
                     doc.entries = entries;
                     doc.apply_diagnostics(cx);
+                    // Our own fold ranges: braces *and* brackets for JSON,
+                    // elements for XML, indentation for YAML. Applied (and
+                    // re-applied after the highlighter) by `sync_folds`.
+                    doc.folds = folds;
                 }
                 this.refresh_compares_for(id, cx);
                 this.refresh_layers(cx);
@@ -936,7 +982,10 @@ impl Workspace {
     ) {
         let Some(doc) = self.active_doc() else { return };
         doc.editor.update(cx, |state, cx| {
-            state.set_cursor_position(Position::new(line as u32, column as u32), window, cx);
+            let pos = Position::new(line as u32, column as u32);
+            // Open any fold hiding the target, or the cursor stops at its edge.
+            state.unfold_at(pos, cx);
+            state.set_cursor_position(pos, window, cx);
             state.focus(window, cx);
         });
     }
@@ -954,6 +1003,87 @@ impl Workspace {
         }
     }
 
+    /// Pick the language of the active tab (status bar menu).
+    pub(crate) fn set_language(
+        &mut self,
+        syntax: &'static str,
+        kind: FileKind,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(doc) = self.active_doc_mut() else {
+            return;
+        };
+        doc.set_language(syntax, kind, cx);
+        let id = doc.id;
+        self.schedule_analyze(id, false, cx);
+        cx.notify();
+    }
+
+    /// Jump to the next problem in the active file (errors first). With no
+    /// problems, toggle the Health panel instead.
+    pub(crate) fn next_issue(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let mut issues: Vec<(np_formats::Severity, usize, usize)> = self
+            .active_doc()
+            .and_then(|d| d.report.as_ref())
+            .map(|r| {
+                r.issues
+                    .iter()
+                    .map(|i| (i.severity, i.line, i.column))
+                    .collect()
+            })
+            .unwrap_or_default();
+        if issues.is_empty() {
+            self.toggle_panel(Panel::Health, cx);
+            return;
+        }
+        // Errors, then warnings, then hints; top to bottom within each.
+        issues.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
+        let i = self.issue_cursor % issues.len();
+        self.issue_cursor = i + 1;
+        let (_, line, col) = issues[i];
+        self.go_to(line, col, window, cx);
+        cx.notify();
+    }
+
+    pub(crate) fn fold(&mut self, fold: bool, cx: &mut Context<Self>) {
+        if let Some(doc) = self.active_doc() {
+            doc.editor.update(cx, |s, cx| {
+                if fold {
+                    s.fold_all(cx)
+                } else {
+                    s.unfold_all(cx)
+                }
+            });
+        }
+    }
+
+    /// JSON: spread the object/array under the cursor over several lines
+    /// (`expand`), or put it on one line.
+    pub(crate) fn reshape_node(
+        &mut self,
+        expand: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(doc) = self.active_doc() else { return };
+        if doc.kind != FileKind::Json {
+            self.notify_info("Expand / collapse object works on JSON.", window, cx);
+            return;
+        }
+        let text = doc.text(cx);
+        let offset = doc.editor.read(cx).cursor();
+        let result = if expand {
+            np_formats::json::expand_at(&text, offset, "  ")
+        } else {
+            np_formats::json::collapse_at(&text, offset)
+        };
+        match result {
+            Ok(new) if new == text => {}
+            Ok(new) => find::replace_whole_text(self.active_doc().unwrap(), new, window, cx),
+            Err(e) => self.notify_info(e, window, cx),
+        }
+    }
+
     // ----- format ----------------------------------------------------------------------
 
     fn format_active(&mut self, minify: bool, window: &mut Window, cx: &mut Context<Self>) {
@@ -967,8 +1097,20 @@ impl Workspace {
                 self.notify_info("Minify is for JSON only.", window, cx);
                 return;
             }
+            (FileKind::Yaml, _) => {
+                self.notify_info(
+                    "YAML is checked, not reformatted: rewriting YAML loses comments and can change meaning.",
+                    window,
+                    cx,
+                );
+                return;
+            }
             (FileKind::Other, _) => {
-                self.notify_info("Format works on JSON and XML files.", window, cx);
+                self.notify_info(
+                    "Format works on JSON and XML. Pick a language from the status bar if this file is one.",
+                    window,
+                    cx,
+                );
                 return;
             }
         };
@@ -1453,22 +1595,6 @@ impl Workspace {
 
     // ----- IIS -----------------------------------------------------------------------------
 
-    fn open_folder_for_iis(
-        &mut self,
-        folder: PathBuf,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        for name in ["web.config", "appsettings.json"] {
-            let p = folder.join(name);
-            if p.is_file() {
-                self.open_path(p, window, cx);
-            }
-        }
-        self.set_panel(Some(Panel::Iis), cx);
-        self.run_iis_check(Some(folder), cx);
-    }
-
     pub(crate) fn run_iis_check(&mut self, folder: Option<PathBuf>, cx: &mut Context<Self>) {
         let folder = folder.or_else(|| {
             self.active_doc()
@@ -1525,13 +1651,47 @@ impl Workspace {
     pub(crate) fn auto_wrap(&self, window: &Window, cx: &App) -> bool {
         let mut width = window.viewport_size().width - px(70.); // gutter and padding
         if self.settings.sidebar {
-            width -= px(crate::chrome::SIDEBAR_WIDTH);
+            width -= px(self.settings.sidebar_width);
         }
         if self.settings.panel.is_some() && self.active_doc().is_some() {
-            width -= px(crate::panels::PANEL_WIDTH);
+            width -= px(self.settings.panel_width);
         }
         let column = cx.theme().mono_font_size * 0.6;
         width < column * 110.
+    }
+
+    /// Keep our fold ranges on the active editor; its highlighter replaces
+    /// them with brace-only ranges whenever it re-parses.
+    fn sync_folds(&mut self, cx: &mut Context<Self>) {
+        let Some(doc) = self.active_doc() else { return };
+        if doc.folds.is_empty() {
+            return;
+        }
+        // Cheap check (runs every frame): count and both ends.
+        let same = {
+            let have = doc.editor.read(cx).fold_candidates();
+            let eq = |h: &gpui_kit::component::input::FoldRange, f: &(usize, usize)| {
+                h.start_line == f.0 && h.end_line == f.1
+            };
+            have.len() == doc.folds.len()
+                && have
+                    .first()
+                    .zip(doc.folds.first())
+                    .is_none_or(|(h, f)| eq(h, f))
+                && have
+                    .last()
+                    .zip(doc.folds.last())
+                    .is_none_or(|(h, f)| eq(h, f))
+        };
+        if !same {
+            let ranges = doc
+                .folds
+                .iter()
+                .map(|(a, b)| gpui_kit::component::input::FoldRange::new(*a, *b))
+                .collect();
+            doc.editor
+                .update(cx, |s, cx| s.apply_highlighter_fold_candidates(ranges, cx));
+        }
     }
 
     fn sync_wrap(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1616,6 +1776,12 @@ impl Workspace {
     }
 }
 
+/// Benchmark mode (`NOTEPADPRO_STARTUP_PROBE`): measure, then quit, and
+/// leave no trace in recent files or history.
+pub(crate) fn probe_mode() -> bool {
+    std::env::var_os("NOTEPADPRO_STARTUP_PROBE").is_some()
+}
+
 pub(crate) fn fmt_time(ms: i64) -> String {
     jiff::Timestamp::from_millisecond(ms)
         .map(|t| {
@@ -1635,7 +1801,39 @@ impl Focusable for Workspace {
 impl Render for Workspace {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.update_title(window);
+        if probe_mode() {
+            // First frame with every file's text shown, then "ready" once the
+            // health check / keys / folds of structured files are applied.
+            static FIRST: std::sync::OnceLock<f64> = std::sync::OnceLock::new();
+            static DONE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+            let ms = || {
+                crate::STARTED
+                    .get()
+                    .map(|t| t.elapsed().as_secs_f64() * 1000.)
+                    .unwrap_or(0.)
+            };
+            let shown = self.tabs.iter().all(|t| match t {
+                TabItem::Doc(d) => d.path.is_none() || d.editor.read(cx).text().len() > 0,
+                _ => true,
+            });
+            if shown {
+                FIRST.get_or_init(ms);
+            }
+            let ready = shown
+                && self.tabs.iter().all(|t| match t {
+                    TabItem::Doc(d) => d.kind == FileKind::Other || d.report.is_some(),
+                    _ => true,
+                });
+            if ready && !DONE.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                println!("startup_ms={:.0}", FIRST.get().copied().unwrap_or(0.));
+                println!("ready_ms={:.0}", ms());
+                window.on_next_frame(|_, cx| cx.quit());
+            } else if !ready {
+                window.request_animation_frame();
+            }
+        }
         self.sync_wrap(window, cx);
+        self.sync_folds(cx);
         self.alert_deletions(window, cx);
         // The go-to bar is transient: clicking elsewhere dismisses it.
         if self.goto.visible && !self.goto.input.focus_handle(cx).is_focused(window) {
@@ -1752,20 +1950,78 @@ impl Render for Workspace {
             }))
             .on_action(cx.listener(|this, _: &CopyPath, window, cx| this.copy_path(window, cx)))
             .on_action(cx.listener(|this, _: &RevealInFolder, _, cx| this.reveal(cx)))
-            .on_action(cx.listener(|_, _: &ToggleTheme, window, cx| {
-                let mode = if cx.theme().mode.is_dark() {
-                    ThemeMode::Light
+            .on_action(cx.listener(|this, _: &ToggleTheme, _, cx| {
+                // Flip between the default light and dark themes.
+                let dark = cx.theme().mode.is_dark();
+                let name = if dark {
+                    crate::theme::DEFAULT_LIGHT
                 } else {
-                    ThemeMode::Dark
+                    crate::theme::DEFAULT_DARK
                 };
-                Theme::change(mode, Some(window), cx);
-                window.refresh();
+                this.set_theme(Some(name.to_string()), cx);
             }))
             .on_action(cx.listener(|this, _: &Quit, window, cx| {
                 if this.confirm_quit(window, cx) {
                     cx.quit();
                 }
             }))
+            // Resizable sidebar and side panel (widths are remembered).
+            .on_drag_move(cx.listener(
+                |this, e: &DragMoveEvent<crate::extras::ResizeSidebar>, _, cx| {
+                    let w = e
+                        .event
+                        .position
+                        .x
+                        .as_f32()
+                        .clamp(crate::extras::MIN_SIDE, crate::extras::MAX_SIDE);
+                    if (w - this.settings.sidebar_width).abs() >= 1. {
+                        this.settings.sidebar_width = w;
+                        this.settings_dirty = true;
+                        cx.notify();
+                    }
+                },
+            ))
+            .on_drag_move(cx.listener(
+                |this, e: &DragMoveEvent<crate::extras::ResizePanel>, window, cx| {
+                    let w = (window.viewport_size().width - e.event.position.x)
+                        .as_f32()
+                        .clamp(
+                            crate::extras::MIN_SIDE + 100.,
+                            crate::extras::MAX_SIDE + 160.,
+                        );
+                    if (w - this.settings.panel_width).abs() >= 1. {
+                        this.settings.panel_width = w;
+                        this.settings_dirty = true;
+                        cx.notify();
+                    }
+                },
+            ))
+            .on_action(
+                cx.listener(|this, _: &OpenFolder, window, cx| this.open_folder_dialog(window, cx)),
+            )
+            .on_action(cx.listener(|this, _: &FoldAll, _, cx| this.fold(true, cx)))
+            .on_action(cx.listener(|this, _: &UnfoldAll, _, cx| this.fold(false, cx)))
+            .on_action(
+                cx.listener(|this, _: &ExpandNode, window, cx| this.reshape_node(true, window, cx)),
+            )
+            .on_action(cx.listener(|this, _: &CollapseNode, window, cx| {
+                this.reshape_node(false, window, cx)
+            }))
+            .on_action(
+                cx.listener(|this, _: &ChooseTheme, window, cx| this.theme_dialog(window, cx)),
+            )
+            .on_action(cx.listener(|this, _: &ZoomIn, _, cx| this.zoom(1., cx)))
+            .on_action(cx.listener(|this, _: &ZoomOut, _, cx| this.zoom(-1., cx)))
+            .on_action(cx.listener(|this, _: &ZoomReset, _, cx| this.zoom(0., cx)))
+            .on_action(cx.listener(|this, _: &AddToExplorer, window, cx| {
+                this.windows_explorer_integration(false, window, cx)
+            }))
+            .on_action(cx.listener(|this, _: &RemoveFromExplorer, window, cx| {
+                this.windows_explorer_integration(true, window, cx)
+            }))
+            .on_action(
+                cx.listener(|this, _: &DefaultApps, window, cx| this.open_default_apps(window, cx)),
+            )
             .on_drop(cx.listener(|this, paths: &ExternalPaths, window, cx| {
                 for p in paths.paths() {
                     this.open_path(p.clone(), window, cx);
@@ -1802,6 +2058,7 @@ impl Render for Workspace {
                                             .h_full()
                                             .child(self.render_main(cx))
                                             .children(self.render_find_bar(cx))
+                                            .children(self.render_welcome(cx))
                                             .children(self.render_goto_bar(cx)),
                                     )
                                     .children(

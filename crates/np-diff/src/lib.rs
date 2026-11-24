@@ -124,6 +124,7 @@ pub fn full_context_patch(left: &str, right: &str, file_name: &str) -> Option<St
 pub enum Structure {
     Json,
     Xml,
+    Yaml,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -174,6 +175,7 @@ pub fn structural_diff(
     let flatten = |s: &str| match kind {
         Structure::Json => json::flatten(s),
         Structure::Xml => xml::flatten(s),
+        Structure::Yaml => np_formats::yaml::flatten(s),
     };
     let old = flatten(left).map_err(StructuralError::Left)?;
     let new = flatten(right).map_err(StructuralError::Right)?;

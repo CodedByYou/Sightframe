@@ -5,9 +5,11 @@ mod actions;
 mod chrome;
 mod compare;
 mod document;
+mod extras;
 mod find;
 mod panels;
 mod settings;
+mod theme;
 mod track_ui;
 mod workspace;
 
@@ -31,7 +33,13 @@ impl Global for MainWindow {}
 /// icon). Filled by the platform callback, drained by the workspace.
 pub type OpenRequests = Arc<Mutex<Vec<PathBuf>>>;
 
+/// When `NOTEPADPRO_STARTUP_PROBE` is set, the first frame prints how long
+/// startup took (process start to first paint) and the app exits. Used by
+/// `scripts/bench.sh` / `scripts/bench-windows.ps1`.
+pub static STARTED: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+
 fn main() {
+    STARTED.get_or_init(std::time::Instant::now);
     let files: Vec<PathBuf> = std::env::args_os().skip(1).map(PathBuf::from).collect();
     let requests: OpenRequests = Arc::default();
 
@@ -51,6 +59,7 @@ fn main() {
 
     app.run(move |cx| {
         gpui_kit::init(cx);
+        theme::load_bundled(cx);
         actions::bind_keys(cx);
         cx.set_menus(actions::menus());
 
@@ -101,7 +110,9 @@ fn main() {
         let (handle, workspace) = gpui_kit::open_window(options, cx, move |window, cx| {
             let view = cx.new(|cx| Workspace::new(window, requests, cx));
             view.update(cx, |ws, cx| {
-                if files.is_empty() {
+                // Folders go to the sidebar; with no file to show, start on
+                // an empty tab (the welcome screen).
+                if !files.iter().any(|f| f.is_file()) {
                     ws.new_file(window, cx);
                 }
                 for f in &files {

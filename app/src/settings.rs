@@ -27,6 +27,16 @@ pub struct Settings {
     /// Compare: lines matching any of these regexes are left out of the line
     /// diff.
     pub ignore_lines: Vec<String>,
+    /// Recently opened files, newest first.
+    pub recent: Vec<String>,
+    /// Folders shown in the sidebar (dropped or opened with Open Folder).
+    pub folders: Vec<String>,
+    /// Theme name; `None` follows the system light/dark setting.
+    pub theme: Option<String>,
+    /// Editor font size in pixels; `None` = the theme's.
+    pub font_size: Option<f32>,
+    pub sidebar_width: f32,
+    pub panel_width: f32,
 }
 
 impl Default for Settings {
@@ -38,6 +48,12 @@ impl Default for Settings {
             mask_secrets: true,
             ignore_keys: Vec::new(),
             ignore_lines: Vec::new(),
+            recent: Vec::new(),
+            folders: Vec::new(),
+            theme: None,
+            font_size: None,
+            sidebar_width: 230.,
+            panel_width: 380.,
         }
     }
 }
@@ -71,6 +87,13 @@ impl Settings {
     /// (the editor is too narrow for comfortable lines).
     pub fn effective_wrap(&self, auto: bool) -> bool {
         self.wrap.unwrap_or(auto)
+    }
+
+    pub fn remember_recent(&mut self, path: &std::path::Path) {
+        let p = path.display().to_string();
+        self.recent.retain(|r| *r != p);
+        self.recent.insert(0, p);
+        self.recent.truncate(12);
     }
 
     pub fn ignores_key(&self, path: &str) -> bool {

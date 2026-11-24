@@ -37,11 +37,13 @@ pub struct Effective {
 /// index.
 pub fn effective(layers: &[Layer]) -> Result<Vec<Effective>, (usize, Issue)> {
     let mut out: Vec<Effective> = Vec::new();
+    // Lowercased path → index in `out` (keys compare case-insensitively).
+    let mut index: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
     for (ix, layer) in layers.iter().enumerate() {
         let entries: Vec<Entry> = json::flatten(&layer.text).map_err(|e| (ix, e))?;
         for e in entries {
             let key = e.path.to_lowercase();
-            match out.iter_mut().find(|x| x.path.to_lowercase() == key) {
+            match index.get(&key).map(|&i| &mut out[i]) {
                 Some(existing) => {
                     if existing.value != e.value || existing.source != ix {
                         let old = std::mem::replace(&mut existing.value, e.value.clone());
@@ -52,14 +54,17 @@ pub fn effective(layers: &[Layer]) -> Result<Vec<Effective>, (usize, Issue)> {
                     existing.source = ix;
                     existing.line = e.line;
                 }
-                None => out.push(Effective {
-                    path: e.path,
-                    value: e.value,
-                    source: ix,
-                    line: e.line,
-                    overrides: Vec::new(),
-                    only_in_override: ix > 0,
-                }),
+                None => {
+                    index.insert(key, out.len());
+                    out.push(Effective {
+                        path: e.path,
+                        value: e.value,
+                        source: ix,
+                        line: e.line,
+                        overrides: Vec::new(),
+                        only_in_override: ix > 0,
+                    });
+                }
             }
         }
     }
@@ -105,6 +110,10 @@ pub fn siblings(path: &Path) -> Option<(PathBuf, Vec<(String, PathBuf)>)> {
         }
     }
     envs.sort_by_key(|(e, _)| e.to_lowercase());
+    // A lone `name.json` with no environment files is not a layered set.
+    if envs.is_empty() {
+        return None;
+    }
     Some((base?, envs))
 }
 

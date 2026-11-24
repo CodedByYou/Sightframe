@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Editor, Input, RopeExt as _};
-use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
+use gpui_kit::component::menu::{ContextMenuExt as _, DropdownMenu as _, PopupMenuItem};
 use gpui_kit::component::status_bar::StatusBar;
 use gpui_kit::component::tab::{Tab, TabBar};
 use gpui_kit::component::tooltip::Tooltip;
@@ -21,7 +21,6 @@ use crate::actions::*;
 use crate::panels::Panel;
 use crate::workspace::{TabItem, Workspace};
 
-pub const SIDEBAR_WIDTH: f32 = 230.;
 /// Same height as the tab strip, so the sidebar header lines up with it.
 const STRIP_HEIGHT: f32 = 32.;
 
@@ -40,6 +39,42 @@ fn sidebar_toggle(open: bool, cx: &mut Context<Workspace>) -> Button {
             "Show open files (⌘B)"
         })
         .on_click(cx.listener(|this, _, _, cx| this.toggle_sidebar(cx)))
+}
+
+/// Languages offered in the status bar: (label, highlighter name, kind).
+pub const LANGUAGES: [(&str, &str, FileKind); 15] = [
+    ("Plain text", "text", FileKind::Other),
+    ("JSON", "json", FileKind::Json),
+    ("XML / .config", "xml", FileKind::Xml),
+    ("YAML", "yaml", FileKind::Yaml),
+    ("INI", "ini", FileKind::Other),
+    ("TOML", "toml", FileKind::Other),
+    ("PowerShell", "powershell", FileKind::Other),
+    ("Batch (.bat, .cmd)", "batch", FileKind::Other),
+    ("Shell", "bash", FileKind::Other),
+    ("SQL", "sql", FileKind::Other),
+    ("Markdown", "markdown", FileKind::Other),
+    ("HTML / Razor", "html", FileKind::Other),
+    ("CSS", "css", FileKind::Other),
+    ("JavaScript", "javascript", FileKind::Other),
+    ("C#", "c#", FileKind::Other),
+];
+
+/// Display name for a highlighter language.
+fn language_label(syntax: &str) -> String {
+    LANGUAGES
+        .iter()
+        .find(|(_, s, _)| s.eq_ignore_ascii_case(syntax))
+        .map(|(l, _, _)| {
+            l.split(" (")
+                .next()
+                .unwrap_or(l)
+                .split(" /")
+                .next()
+                .unwrap_or(l)
+                .to_string()
+        })
+        .unwrap_or_else(|| syntax.to_string())
 }
 
 pub fn risk_color(env: Environment, theme: &Theme) -> Hsla {
@@ -81,6 +116,7 @@ fn kind_icon(kind: FileKind) -> IconName {
     match kind {
         FileKind::Json => IconName::FileText,
         FileKind::Xml => IconName::Settings2,
+        FileKind::Yaml => IconName::FileText,
         FileKind::Other => IconName::File,
     }
 }
@@ -102,6 +138,7 @@ impl Workspace {
         let muted = theme.muted_foreground;
 
         let toggle = (!self.settings.sidebar).then(|| sidebar_toggle(false, cx));
+        let ws_entity = cx.entity();
         let tabs = self.tabs.iter().enumerate().map(|(ix, t)| {
             let id = t.id();
             let (name, hint, dirty, icon, env) = match t {
@@ -125,9 +162,11 @@ impl Workspace {
                     None,
                 ),
             };
+            let ws_entity = ws_entity.clone();
             Tab::new()
                 .child(
                     h_flex()
+                        .id(("tab-body", id as usize))
                         .gap_1p5()
                         .items_center()
                         .child(Icon::new(icon).xsmall().text_color(muted))
@@ -140,7 +179,8 @@ impl Workspace {
                         })
                         .when(dirty, |el| {
                             el.child(div().text_xs().text_color(theme.warning).child("●"))
-                        }),
+                        })
+                        .context_menu(move |menu, _, cx| ws_entity.read(cx).tab_menu(id, menu, cx)),
                 )
                 .suffix(
                     Button::new(("close", id as usize))
@@ -340,15 +380,11 @@ impl Workspace {
             }
         }
 
-        v_flex()
+        let folders = crate::extras::render_folders(self, cx);
+        let scroll = v_flex()
             .id("sidebar")
-            .w(px(SIDEBAR_WIDTH))
-            .h_full()
-            .flex_shrink_0()
+            .size_full()
             .overflow_y_scroll()
-            .border_r_1()
-            .border_color(theme.border)
-            .bg(theme.sidebar)
             .text_sm()
             .text_color(theme.sidebar_foreground)
             .child(
@@ -372,6 +408,26 @@ impl Workspace {
                     ),
             )
             .child(list)
+            .children(folders);
+        div()
+            .relative()
+            .w(px(self.settings.sidebar_width))
+            .h_full()
+            .flex_shrink_0()
+            .border_r_1()
+            .border_color(theme.border)
+            .bg(theme.sidebar)
+            .child(scroll)
+            .child(
+                gpui_kit::component::resizable::resize_handle::<_, crate::extras::ResizeSidebar>(
+                    "sidebar-edge",
+                    Axis::Horizontal,
+                )
+                .inside(gpui_kit::component::resizable::HandleEdge::Trailing)
+                .on_drag(crate::extras::ResizeSidebar, |drag, _, _, cx| {
+                    cx.new(|_| drag.clone())
+                }),
+            )
     }
 
     /// Breadcrumb for the active file. The folder that tells it apart from
@@ -799,11 +855,28 @@ impl Workspace {
     pub(crate) fn render_main(&self, cx: &mut Context<Self>) -> AnyElement {
         match self.tabs.get(self.active) {
             Some(TabItem::Doc(d)) => Editor::new(&d.editor)
+                .context_menu(|menu, _, _| {
+                    use gpui_kit::component::input::{Copy, Cut, Paste, SelectAll};
+                    menu.menu("Cut", Box::new(Cut))
+                        .menu("Copy", Box::new(Copy))
+                        .menu("Paste", Box::new(Paste))
+                        .menu("Select All", Box::new(SelectAll))
+                        .separator()
+                        .menu("Format Document", Box::new(FormatDocument))
+                        .menu("Expand Object to Lines", Box::new(ExpandNode))
+                        .menu("Collapse Object to One Line", Box::new(CollapseNode))
+                        .separator()
+                        .menu("Fold All", Box::new(FoldAll))
+                        .menu("Unfold All", Box::new(UnfoldAll))
+                        .separator()
+                        .menu("Find and Replace", Box::new(FindReplace))
+                        .menu("Compare with Saved Version", Box::new(CompareWithSaved))
+                })
                 .bordered(false)
                 .p_0()
                 .h(relative(1.))
                 .font_family(cx.theme().mono_font_family.clone())
-                .text_size(cx.theme().mono_font_size)
+                .text_size(self.editor_font_size(cx))
                 .into_any_element(),
             Some(TabItem::Compare(c)) => {
                 crate::panels::render_compare(self, c, cx).into_any_element()
@@ -838,27 +911,32 @@ impl Workspace {
             Some(r) if r.warnings() > 0 => {
                 (format!("⚠ {} warning(s)", r.warnings()), theme.warning)
             }
-            Some(_) => (
-                format!(
-                    "✓ Valid {}",
-                    if doc.kind == FileKind::Json {
-                        "JSON"
-                    } else {
-                        "XML"
-                    }
-                ),
-                theme.success,
-            ),
+            Some(_) => (format!("✓ Valid {}", doc.kind.label()), theme.success),
         };
-        bar = bar.left(panel_button(
-            "sb-health",
-            Panel::Health,
-            div()
-                .text_color(health_color)
-                .child(health_label)
-                .into_any_element(),
-            "Health (⌘⇧M)",
-        ));
+        let has_issues = doc.report.as_ref().is_some_and(|r| !r.issues.is_empty());
+        bar = bar.left(
+            Button::new("sb-health")
+                .ghost()
+                .xsmall()
+                .selected(open == Some(Panel::Health))
+                .tooltip(if has_issues {
+                    "Jump to the next problem (the Health panel lists them all: ⌘⇧M)"
+                } else {
+                    "Health (⌘⇧M)"
+                })
+                .child(div().text_color(health_color).child(health_label))
+                .on_click(cx.listener(|this, _, window, cx| this.next_issue(window, cx))),
+        );
+        if matches!(doc.kind, FileKind::Json | FileKind::Xml) {
+            bar = bar.left(
+                Button::new("sb-format")
+                    .ghost()
+                    .xsmall()
+                    .label("Format")
+                    .tooltip("Format document (⌥⇧F)")
+                    .on_click(|_, window, cx| window.dispatch_action(Box::new(FormatDocument), cx)),
+            );
+        }
         if doc.kind != FileKind::Other {
             let keys = if self.layers.is_some() {
                 format!("Keys {} · layered", doc.entries.len())
@@ -914,8 +992,12 @@ impl Workspace {
         let sel_label = if sel.is_empty() {
             String::new()
         } else {
-            let chars = state.text().slice(sel).to_string().chars().count();
-            format!(" ({chars} selected)")
+            if sel.len() > 256 * 1024 {
+                format!(" ({} KB selected)", sel.len() / 1024)
+            } else {
+                let chars = state.text().slice(sel).to_string().chars().count();
+                format!(" ({chars} selected)")
+            }
         };
         let lang = state.language_name().to_string();
         let encoding = doc.encoding;
@@ -923,6 +1005,63 @@ impl Workspace {
         let has_path = doc.path.is_some();
         let wrap = self.settings.wrap;
         let ws = cx.entity().downgrade();
+        let font_menu = {
+            let ws = ws.clone();
+            let size = self.editor_font_size(cx).as_f32().round() as i32;
+            Button::new("font-size")
+                .ghost()
+                .xsmall()
+                .label(format!("{size}px"))
+                .tooltip("Text size (⌘+ / ⌘− / ⌘0)")
+                .dropdown_menu_with_anchor(Anchor::BottomRight, move |mut menu, _, _| {
+                    menu = menu.label("Text size");
+                    for s in [10, 11, 12, 13, 14, 15, 16, 18, 20, 22, 24] {
+                        let ws = ws.clone();
+                        menu = menu.item(
+                            PopupMenuItem::new(format!("{s}px"))
+                                .checked(s == size)
+                                .on_click(move |_, _, cx| {
+                                    let _ = ws.update(cx, |this, cx| {
+                                        this.settings.font_size = Some(s as f32);
+                                        this.settings.save();
+                                        cx.notify();
+                                    });
+                                }),
+                        );
+                    }
+                    let ws = ws.clone();
+                    menu.separator()
+                        .item(PopupMenuItem::new("Reset to theme default").on_click(
+                            move |_, _, cx| {
+                                let _ = ws.update(cx, |this, cx| this.zoom(0., cx));
+                            },
+                        ))
+                })
+        };
+        let language_menu = {
+            let ws = ws.clone();
+            let current = lang.clone();
+            Button::new("language")
+                .ghost()
+                .xsmall()
+                .label(language_label(&lang))
+                .tooltip("Language: highlighting and checks")
+                .dropdown_menu_with_anchor(Anchor::BottomRight, move |mut menu, _, _| {
+                    menu = menu.label("Language");
+                    for (label, syntax, kind) in LANGUAGES {
+                        let ws = ws.clone();
+                        menu = menu.item(
+                            PopupMenuItem::new(label)
+                                .checked(current.eq_ignore_ascii_case(syntax))
+                                .on_click(move |_, _, cx| {
+                                    let _ = ws
+                                        .update(cx, |this, cx| this.set_language(syntax, kind, cx));
+                                }),
+                        );
+                    }
+                    menu
+                })
+        };
 
         let encoding_menu = {
             let ws = ws.clone();
@@ -1023,12 +1162,8 @@ impl Workspace {
                     cx.listener(|_, _, window, cx| window.dispatch_action(Box::new(GoToLine), cx)),
                 ),
         )
-        .right(
-            div()
-                .text_xs()
-                .text_color(theme.muted_foreground)
-                .child(lang),
-        )
+        .right(language_menu)
+        .right(font_menu)
         .right(encoding_menu)
         .right(eol_menu)
         .right(wrap_menu)

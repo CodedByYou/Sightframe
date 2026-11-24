@@ -20,6 +20,10 @@ use sha2::{Digest, Sha256};
 /// Snapshots kept per file before the oldest unlabelled ones are pruned.
 pub const MAX_SNAPSHOTS: usize = 300;
 
+/// Files larger than this are not snapshotted automatically (big logs and
+/// data dumps would fill the store); labelled manual snapshots still are.
+pub const MAX_AUTO_BYTES: usize = 16 * 1024 * 1024;
+
 #[derive(Debug, thiserror::Error)]
 pub enum HistoryError {
     #[error("history: {0}")]
@@ -128,6 +132,9 @@ impl Store {
         reason: Reason,
         label: Option<String>,
     ) -> Result<Option<Snapshot>, HistoryError> {
+        if bytes.len() > MAX_AUTO_BYTES && reason != Reason::Manual {
+            return Ok(None);
+        }
         let dir = self.dir_for(path);
         fs::create_dir_all(dir.join("blobs"))?;
         let mut index = self.load_index(&dir)?;
@@ -301,6 +308,26 @@ mod tests {
         assert_eq!(
             store.read(&file, &store.list(&file).unwrap()[0]).unwrap(),
             b"{\"a\":1}"
+        );
+    }
+
+    #[test]
+    fn huge_files_are_not_auto_snapshotted() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = Store::at(tmp.path().join("h"));
+        let file = tmp.path().join("big.log");
+        let big = vec![b'x'; MAX_AUTO_BYTES + 1];
+        assert!(
+            store
+                .snapshot(&file, &big, Reason::Opened, None)
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            store
+                .snapshot(&file, &big, Reason::Manual, Some("keep".into()))
+                .unwrap()
+                .is_some()
         );
     }
 
