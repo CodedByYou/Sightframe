@@ -8,6 +8,7 @@ mod document;
 mod find;
 mod panels;
 mod settings;
+mod track_ui;
 mod workspace;
 
 use std::path::PathBuf;

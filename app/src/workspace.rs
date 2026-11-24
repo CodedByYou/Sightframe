@@ -77,6 +77,9 @@ pub struct Workspace {
     pub(crate) history: Option<Store>,
     pub(crate) history_list: Vec<Snapshot>,
     pub(crate) iis: Option<IisState>,
+    pub(crate) track: Option<crate::track_ui::TrackView>,
+    pub(crate) track_store: Option<PathBuf>,
+    pub(crate) track_inputs: crate::track_ui::TrackInputs,
     window_title: String,
     _subscriptions: Vec<Subscription>,
     _watcher: Task<()>,
@@ -101,7 +104,17 @@ impl Workspace {
         ignore_keys_input.update(cx, |s, cx| s.set_value(keys, window, cx));
         ignore_lines_input.update(cx, |s, cx| s.set_value(lines, window, cx));
 
+        let track_inputs = crate::track_ui::TrackInputs::new(window, cx);
         let mut subs = Vec::new();
+        subs.push(cx.subscribe_in(
+            &track_inputs.note,
+            window,
+            |this, _, ev: &InputEvent, window, cx| {
+                if let InputEvent::PressEnter { .. } = ev {
+                    this.take_track_checkpoint(window, cx);
+                }
+            },
+        ));
         subs.push(cx.subscribe_in(
             &find.find_input,
             window,
@@ -162,6 +175,9 @@ impl Workspace {
                 cx.background_executor()
                     .timer(Duration::from_millis(1500))
                     .await;
+                // Tracked folder: notice added/changed/deleted files, wherever
+                // the change came from.
+                let _ = this.update(cx, |this, cx| this.refresh_track_status(cx));
                 let Ok(list) = this.update(cx, |this, _| this.watch_list()) else {
                     break;
                 };
@@ -236,6 +252,9 @@ impl Workspace {
             history: Store::open_default().ok(),
             history_list: Vec::new(),
             iis: None,
+            track: None,
+            track_store: np_track::Tracker::default_store(),
+            track_inputs,
             window_title: String::new(),
             _subscriptions: subs,
             _watcher: watcher,
@@ -422,6 +441,7 @@ impl Workspace {
         self.refresh_find(cx);
         self.reload_history_list();
         self.refresh_layers(cx);
+        self.sync_tracker(cx);
         if self.settings.panel == Some(Panel::Iis) {
             self.run_iis_check(None, cx);
         }
@@ -707,6 +727,11 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
+        // Keep whatever is on disk right now (someone else may have changed
+        // it in the last moments) before overwriting it.
+        if let Ok(disk) = std::fs::read(path) {
+            self.snapshot(path, &disk, Reason::ChangedOnDisk, None);
+        }
         let Some(doc) = self.doc_mut(id) else {
             return false;
         };
@@ -717,6 +742,7 @@ impl Workspace {
                 doc.mixed_line_endings = false;
                 self.snapshot(path, &bytes, Reason::Saved, None);
                 self.reload_history_list();
+                self.refresh_track_status(cx);
                 cx.notify();
                 true
             }
@@ -984,13 +1010,27 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.open_compare_as(left, right, None, window, cx);
+    }
+
+    /// Like `open_compare`, with the file name and kind given when neither
+    /// side is an open tab (e.g. a deleted file vs its checkpoint).
+    pub(crate) fn open_compare_as(
+        &mut self,
+        left: Side,
+        right: Side,
+        named: Option<(String, FileKind)>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let source = right
             .doc
             .and_then(|id| self.doc(id))
             .or_else(|| left.doc.and_then(|id| self.doc(id)));
-        let (name, kind) = match source {
-            Some(d) => (d.file_name(), d.kind),
-            None => ("file".into(), np_core::detect_kind(None, &right.text)),
+        let (name, kind) = match (source, named) {
+            (Some(d), _) => (d.file_name(), d.kind),
+            (None, Some(n)) => n,
+            (None, None) => ("file".into(), np_core::detect_kind(None, &right.text)),
         };
         let id = self.alloc_id();
         let view = CompareView::new(id, &name, kind, left, right, &self.settings, cx);
@@ -1455,6 +1495,10 @@ impl Workspace {
             Some(Panel::History) => self.reload_history_list(),
             Some(Panel::Iis) => self.run_iis_check(None, cx),
             Some(Panel::Keys) => self.refresh_layers(cx),
+            Some(Panel::Changes) => {
+                self.sync_tracker(cx);
+                self.refresh_track_status(cx);
+            }
             _ => {}
         }
         cx.notify();
@@ -1592,6 +1636,7 @@ impl Render for Workspace {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.update_title(window);
         self.sync_wrap(window, cx);
+        self.alert_deletions(window, cx);
         // The go-to bar is transient: clicking elsewhere dismisses it.
         if self.goto.visible && !self.goto.input.focus_handle(cx).is_focused(window) {
             self.goto.visible = false;
@@ -1683,6 +1728,14 @@ impl Render for Workspace {
                 cx.listener(|this, _: &ShowHistory, _, cx| this.toggle_panel(Panel::History, cx)),
             )
             .on_action(cx.listener(|this, _: &ShowIis, _, cx| this.toggle_panel(Panel::Iis, cx)))
+            .on_action(
+                cx.listener(|this, _: &ShowChanges, _, cx| this.toggle_panel(Panel::Changes, cx)),
+            )
+            .on_action(
+                cx.listener(|this, _: &TrackFolder, window, cx| {
+                    this.track_folder_dialog(window, cx)
+                }),
+            )
             .on_action(cx.listener(|this, _: &HidePanel, _, cx| this.set_panel(None, cx)))
             .on_action(cx.listener(|this, _: &TakeSnapshot, window, cx| {
                 this.set_panel(Some(Panel::History), cx);

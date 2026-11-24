@@ -51,31 +51,23 @@ pub fn risk_color(env: Environment, theme: &Theme) -> Hsla {
 }
 
 /// A compact coloured pill: red for production, amber for staging/UAT.
+/// A quiet environment label: a coloured dot and the name, no box.
 pub fn env_badge(env: Environment, theme: &Theme) -> Div {
     let c = risk_color(env, theme);
-    div()
-        .px_1()
-        .rounded(px(3.))
-        .text_size(px(9.5))
-        .font_weight(FontWeight::BOLD)
+    h_flex()
+        .flex_shrink_0()
+        .gap_1()
+        .items_center()
+        .text_xs()
+        .font_weight(FontWeight::MEDIUM)
         .text_color(c)
-        .bg(c.opacity(0.14))
-        .border_1()
-        .border_color(c.opacity(0.5))
-        .child(env.badge())
+        .child(div().size(px(6.)).rounded_full().bg(c))
+        .child(env.name())
 }
 
 /// A small coloured dot with the environment name on hover.
 pub fn env_dot(id: impl Into<ElementId>, env: Environment, theme: &Theme) -> Stateful<Div> {
-    let label = match env {
-        Environment::Production => "Production",
-        Environment::Staging => "Staging",
-        Environment::Uat => "UAT",
-        Environment::Qa => "QA",
-        Environment::Test => "Test",
-        Environment::Development => "Development",
-        Environment::Local => "Local",
-    };
+    let label = env.name();
     div()
         .id(id.into())
         .size(px(7.))
@@ -432,10 +424,12 @@ impl Workspace {
             })
             .collect();
         let env = np_core::detect_environment(&path);
-        let risk = env.map(|e| risk_color(e, &theme));
 
-        let keep: Vec<usize> = if segs.len() > 9 {
-            (0..2).chain(segs.len() - 6..segs.len()).collect()
+        // Long paths: the root, then the last four folders and the file.
+        let keep: Vec<usize> = if segs.len() > 6 {
+            std::iter::once(0)
+                .chain(segs.len() - 5..segs.len())
+                .collect()
         } else {
             (0..segs.len()).collect()
         };
@@ -448,11 +442,12 @@ impl Workspace {
         let mut prev: Option<usize> = None;
         for &i in &keep {
             if let Some(p) = prev {
-                crumbs = crumbs.child(div().px_0p5().child(if i > p + 1 {
-                    "› … ›"
-                } else {
-                    "›"
-                }));
+                crumbs = crumbs.child(
+                    div()
+                        .px_0p5()
+                        .text_color(theme.muted_foreground.opacity(0.6))
+                        .child(if i > p + 1 { "/ … /" } else { "/" }),
+                );
             }
             prev = Some(i);
             let seg = &segs[i];
@@ -476,23 +471,21 @@ impl Workspace {
                     .hover(|s| s.bg(theme.secondary_hover).text_color(theme.foreground))
                     .on_click(move |_, _, cx| cx.reveal_path(&seg_path));
                 if Some(i) == decider {
-                    let c = risk.unwrap_or(theme.primary);
+                    // The folder that tells same-named files apart: quietly
+                    // emphasised, not boxed.
                     el = el
                         .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(c)
-                        .bg(c.opacity(0.14))
-                        .border_1()
-                        .border_color(c.opacity(0.45));
+                        .text_color(theme.foreground)
+                        .bg(theme.secondary);
                 }
             }
             crumbs = crumbs.child(el);
         }
 
         let mut row = bar()
-            .when(env.is_some_and(|e| e.risk() == Risk::High), |el| {
-                el.border_l_4().border_color(theme.danger).pl_2()
+            .when_some(env, |el, e| {
+                el.child(div().pr_1().child(env_badge(e, &theme)))
             })
-            .when_some(env, |el, e| el.child(env_badge(e, &theme)))
             .child(crumbs);
         for (ix, hint) in siblings {
             let other_env = match &self.tabs[ix] {
@@ -887,6 +880,17 @@ impl Workspace {
                     .child(format!("History {}", self.history_list.len()))
                     .into_any_element(),
                 "Versions of this file (⌘⇧Y)",
+            ));
+            let changes = match &self.track {
+                Some(t) if t.changes.is_empty() => "Changes".to_string(),
+                Some(t) => format!("Changes {}", t.changes.len()),
+                None => "Track folder".to_string(),
+            };
+            bar = bar.left(panel_button(
+                "sb-changes",
+                Panel::Changes,
+                div().child(changes).into_any_element(),
+                "Tracked folder: changes, checkpoints, restore, blame (⌘⇧K)",
             ));
             bar = bar.left(panel_button(
                 "sb-iis",

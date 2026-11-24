@@ -17,6 +17,7 @@ np-diff = { path = "crates/np-diff" }
 np-history = { path = "crates/np-history" }
 np-search = { path = "crates/np-search" }
 np-iis = { path = "crates/np-iis" }
+np-track = { path = "crates/np-track" }
 thiserror = "2"
 regex = "1"
 similar = "2"

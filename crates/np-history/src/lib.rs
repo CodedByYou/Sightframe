@@ -81,9 +81,9 @@ pub struct Store {
 
 impl Store {
     /// The per-user store, e.g. `~/Library/Application Support/NotePadPro/history`
-    /// or `%APPDATA%\NotePadPro\history`.
+    /// or `%LOCALAPPDATA%\NotePadPro\history` (local: configs hold secrets, never roam).
     pub fn open_default() -> Result<Self, HistoryError> {
-        let base = dirs::data_dir().ok_or(HistoryError::NoDataDir)?;
+        let base = dirs::data_local_dir().ok_or(HistoryError::NoDataDir)?;
         Ok(Self::at(base.join("NotePadPro").join("history")))
     }
 

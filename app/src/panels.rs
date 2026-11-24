@@ -26,6 +26,7 @@ pub enum Panel {
     Keys,
     History,
     Iis,
+    Changes,
 }
 
 impl Panel {
@@ -35,6 +36,7 @@ impl Panel {
             Panel::Keys => "Keys",
             Panel::History => "History",
             Panel::Iis => "IIS check",
+            Panel::Changes => "Changes",
         }
     }
 }
@@ -75,6 +77,7 @@ pub fn render_panel(
         Panel::Keys => render_keys(ws, window, cx),
         Panel::History => render_history(ws, cx),
         Panel::Iis => render_iis(ws, cx),
+        Panel::Changes => crate::track_ui::render_changes_panel(ws, cx),
     };
 
     v_flex()
@@ -114,7 +117,7 @@ fn short_key(path: &str) -> String {
     }
 }
 
-fn section_title(text: &str) -> Div {
+pub(crate) fn section_title(text: &str) -> Div {
     div()
         .text_sm()
         .font_weight(FontWeight::SEMIBOLD)

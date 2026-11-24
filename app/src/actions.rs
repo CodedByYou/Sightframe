@@ -30,6 +30,8 @@ actions!(
         ShowKeys,
         ShowHistory,
         ShowIis,
+        ShowChanges,
+        TrackFolder,
         HidePanel,
         TakeSnapshot,
         CompareWithFile,
@@ -104,6 +106,7 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new(k("secondary-shift-o"), ShowKeys, ws),
         KeyBinding::new(k("secondary-shift-y"), ShowHistory, ws),
         KeyBinding::new(k("secondary-shift-i"), ShowIis, ws),
+        KeyBinding::new(k("secondary-shift-k"), ShowChanges, ws),
         KeyBinding::new(k("secondary-shift-d"), CompareWithFile, ws),
         KeyBinding::new(k("secondary-q"), Quit, None),
     ]);
@@ -119,6 +122,7 @@ pub fn menus() -> Vec<Menu> {
         Menu::new("File").items([
             MenuItem::action("New", NewFile),
             MenuItem::action("Open…", OpenFile),
+            MenuItem::action("Track Folder…", TrackFolder),
             MenuItem::action("Reopen Closed Tab", ReopenClosedTab),
             MenuItem::separator(),
             MenuItem::action("Save", Save),
@@ -158,6 +162,7 @@ pub fn menus() -> Vec<Menu> {
             MenuItem::action("Keys", ShowKeys),
             MenuItem::action("History", ShowHistory),
             MenuItem::action("IIS Check", ShowIis),
+            MenuItem::action("Changes (tracked folder)", ShowChanges),
             MenuItem::action("Hide Panel", HidePanel),
             MenuItem::separator(),
             MenuItem::action("Next Tab", NextTab),

@@ -30,6 +30,19 @@ impl Environment {
         }
     }
 
+    /// Full name for labels: "Production", "Staging", ….
+    pub fn name(self) -> &'static str {
+        match self {
+            Environment::Production => "Production",
+            Environment::Staging => "Staging",
+            Environment::Uat => "UAT",
+            Environment::Qa => "QA",
+            Environment::Test => "Test",
+            Environment::Development => "Development",
+            Environment::Local => "Local",
+        }
+    }
+
     /// Production is the one to be careful with; pre-production is close.
     pub fn risk(self) -> Risk {
         match self {

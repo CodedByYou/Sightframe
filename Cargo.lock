@@ -4230,6 +4230,7 @@ dependencies = [
  "np-history",
  "np-iis",
  "np-search",
+ "np-track",
  "regex",
  "serde",
  "serde_json",
@@ -4325,6 +4326,19 @@ name = "np-search"
 version = "0.1.0"
 dependencies = [
  "regex",
+]
+
+[[package]]
+name = "np-track"
+version = "0.1.0"
+dependencies = [
+ "dirs 6.0.0",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "similar",
+ "tempfile",
+ "thiserror 2.0.21",
 ]
 
 [[package]]
