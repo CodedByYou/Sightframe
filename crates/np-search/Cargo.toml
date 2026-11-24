@@ -1,0 +1,10 @@
+[package]
+name = "np-search"
+description = "Find and replace: literal or regex, case and whole-word options, capture groups."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+regex = { workspace = true }

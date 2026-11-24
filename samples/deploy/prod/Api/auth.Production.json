@@ -1,0 +1,4 @@
+{
+  "Jwt": { "Audience": "orders-api-prod" },
+  "AllowedOrigins": [ "https://orders.example.test" ]
+}

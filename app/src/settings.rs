@@ -1,0 +1,81 @@
+//! Preferences remembered between runs, stored as JSON in the user's config
+//! folder (`~/Library/Application Support/NotePadPro/settings.json`,
+//! `%APPDATA%\NotePadPro\settings.json`).
+
+use std::path::PathBuf;
+
+use serde::{Deserialize, Serialize};
+
+use crate::panels::Panel;
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Settings {
+    /// The side panel the user left open; `None` = closed. Never opened by
+    /// the app on its own.
+    pub panel: Option<Panel>,
+    /// Word wrap: `None` = automatic (wrap when the editor is narrower than
+    /// about 110 columns),
+    /// otherwise the user's explicit choice.
+    pub wrap: Option<bool>,
+    /// Left sidebar with open files grouped by folder.
+    pub sidebar: bool,
+    /// Mask passwords and connection strings in lists and compares.
+    pub mask_secrets: bool,
+    /// Compare: key paths to ignore (`*` wildcards).
+    pub ignore_keys: Vec<String>,
+    /// Compare: lines matching any of these regexes are left out of the line
+    /// diff.
+    pub ignore_lines: Vec<String>,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            panel: None,
+            wrap: None,
+            sidebar: true,
+            mask_secrets: true,
+            ignore_keys: Vec::new(),
+            ignore_lines: Vec::new(),
+        }
+    }
+}
+
+fn file() -> Option<PathBuf> {
+    Some(dirs::config_dir()?.join("NotePadPro").join("settings.json"))
+}
+
+impl Settings {
+    pub fn load() -> Self {
+        file()
+            .and_then(|f| std::fs::read(f).ok())
+            .and_then(|b| serde_json::from_slice(&b).ok())
+            .unwrap_or_default()
+    }
+
+    pub fn save(&self) {
+        let Some(f) = file() else { return };
+        if let Some(dir) = f.parent() {
+            let _ = std::fs::create_dir_all(dir);
+        }
+        if let Ok(bytes) = serde_json::to_vec_pretty(self) {
+            let tmp = f.with_extension("json.tmp");
+            if std::fs::write(&tmp, bytes).is_ok() {
+                let _ = std::fs::rename(tmp, f);
+            }
+        }
+    }
+
+    /// Whether lines should wrap right now. `auto` is the automatic choice
+    /// (the editor is too narrow for comfortable lines).
+    pub fn effective_wrap(&self, auto: bool) -> bool {
+        self.wrap.unwrap_or(auto)
+    }
+
+    pub fn ignores_key(&self, path: &str) -> bool {
+        self.ignore_keys
+            .iter()
+            .any(|p| np_diff::glob_match(p, path))
+    }
+}

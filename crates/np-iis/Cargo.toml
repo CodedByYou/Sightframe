@@ -1,0 +1,10 @@
+[package]
+name = "np-iis"
+description = "IIS deployment checks: log folders, app pool identities, NTFS write access via icacls."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+np-formats = { workspace = true }
