@@ -1,0 +1,15 @@
+[package]
+name = "np-bigfile"
+description = "View huge text/log files without loading them: sparse line index, chunked reads, streamed search, follow."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+encoding_rs = { workspace = true }
+memchr = { workspace = true }
+regex = { workspace = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }

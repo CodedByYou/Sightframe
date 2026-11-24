@@ -16,6 +16,9 @@ pub enum TextEncoding {
     /// Not valid UTF-8 and no BOM: decoded as Windows-1252, the usual legacy
     /// encoding for Windows text files.
     Windows1252,
+    /// Legacy Windows ANSI for Arabic. The default for files that are not
+    /// UTF-8 on a Windows machine whose ANSI code page is 1256.
+    Windows1256,
 }
 
 impl TextEncoding {
@@ -26,6 +29,7 @@ impl TextEncoding {
             TextEncoding::Utf16Le => "UTF-16 LE",
             TextEncoding::Utf16Be => "UTF-16 BE",
             TextEncoding::Windows1252 => "Windows-1252",
+            TextEncoding::Windows1256 => "Windows-1256",
         }
     }
 
@@ -37,16 +41,56 @@ impl TextEncoding {
             TextEncoding::Utf16Le => "Windows \"Unicode\" (PowerShell 5 redirects)",
             TextEncoding::Utf16Be => "Rare; big-endian Unicode",
             TextEncoding::Windows1252 => "Legacy Windows ANSI (Western)",
+            TextEncoding::Windows1256 => "Legacy Windows ANSI (Arabic)",
         }
     }
 
-    pub const ALL: [TextEncoding; 5] = [
+    pub const ALL: [TextEncoding; 6] = [
         TextEncoding::Utf8,
         TextEncoding::Utf8Bom,
         TextEncoding::Utf16Le,
         TextEncoding::Utf16Be,
         TextEncoding::Windows1252,
+        TextEncoding::Windows1256,
     ];
+
+    /// The single-byte code page behind a legacy encoding.
+    fn legacy(self) -> Option<&'static encoding_rs::Encoding> {
+        match self {
+            TextEncoding::Windows1252 => Some(encoding_rs::WINDOWS_1252),
+            TextEncoding::Windows1256 => Some(encoding_rs::WINDOWS_1256),
+            _ => None,
+        }
+    }
+
+    /// What a file that is not valid UTF-8 (and has no BOM) is read as:
+    /// the machine's ANSI code page on Windows when it is Arabic (1256),
+    /// else Windows-1252.
+    pub fn legacy_default() -> TextEncoding {
+        #[cfg(windows)]
+        {
+            unsafe extern "system" {
+                fn GetACP() -> u32;
+            }
+            // SAFETY: GetACP takes no arguments and only returns a number.
+            if unsafe { GetACP() } == 1256 {
+                return TextEncoding::Windows1256;
+            }
+        }
+        TextEncoding::Windows1252
+    }
+}
+
+/// The first character of `text` that `encoding` cannot store (only legacy
+/// code pages can fail; Unicode encodings store everything). Saving such text
+/// would otherwise write `&#1601;`-style codes in place of the letters.
+pub fn unencodable(text: &str, encoding: TextEncoding) -> Option<char> {
+    let enc = encoding.legacy()?;
+    let mut buf = [0u8; 4];
+    text.chars().filter(|c| !c.is_ascii()).find(|c| {
+        let (_, _, had_errors) = enc.encode(c.encode_utf8(&mut buf));
+        had_errors
+    })
 }
 
 impl fmt::Display for TextEncoding {
@@ -146,7 +190,9 @@ pub fn decode_as(bytes: &[u8], encoding: TextEncoding) -> String {
             .decode_without_bom_handling(bytes.strip_prefix(&[0xFE, 0xFF]).unwrap_or(bytes))
             .0
             .into_owned(),
-        TextEncoding::Windows1252 => encoding_rs::WINDOWS_1252
+        TextEncoding::Windows1252 | TextEncoding::Windows1256 => encoding
+            .legacy()
+            .expect("legacy encoding")
             .decode_without_bom_handling(bytes)
             .0
             .into_owned(),
@@ -188,8 +234,10 @@ pub fn encode(text: &str, encoding: TextEncoding, line_ending: LineEnding) -> Ve
             }
             out
         }
-        TextEncoding::Windows1252 => {
-            let (bytes, _, _) = encoding_rs::WINDOWS_1252.encode(&text);
+        TextEncoding::Windows1252 | TextEncoding::Windows1256 => {
+            // Unstorable characters become `&#NNNN;`: callers that write to
+            // disk check `unencodable` first.
+            let (bytes, _, _) = encoding.legacy().expect("legacy encoding").encode(&text);
             bytes.into_owned()
         }
     }
@@ -213,8 +261,10 @@ fn decode_bytes(bytes: &[u8]) -> (String, TextEncoding) {
     match std::str::from_utf8(bytes) {
         Ok(text) => (text.to_owned(), TextEncoding::Utf8),
         Err(_) => {
-            let (text, _) = encoding_rs::WINDOWS_1252.decode_without_bom_handling(bytes);
-            (text.into_owned(), TextEncoding::Windows1252)
+            let encoding = TextEncoding::legacy_default();
+            let enc = encoding.legacy().expect("legacy encoding");
+            let (text, _) = enc.decode_without_bom_handling(bytes);
+            (text.into_owned(), encoding)
         }
     }
 }
@@ -296,6 +346,7 @@ mod tests {
         let bytes = b"caf\xE9\r\n";
         let d = decode(bytes);
         assert_eq!(d.encoding, TextEncoding::Windows1252);
+        assert!(unencodable("café", TextEncoding::Windows1252).is_none());
         assert_eq!(d.text, "café\n");
         roundtrip(bytes);
     }
@@ -318,5 +369,26 @@ mod tests {
         assert_eq!(d.line_ending, LineEnding::CrLf);
         assert!(d.mixed_line_endings);
         assert_eq!(d.text, "a\nb\nc\n");
+    }
+
+    #[test]
+    fn arabic_legacy_and_unicode() {
+        let text = "Server=db;Name=اختبار";
+        // Unicode encodings store Arabic as is.
+        for e in [
+            TextEncoding::Utf8,
+            TextEncoding::Utf8Bom,
+            TextEncoding::Utf16Le,
+        ] {
+            assert!(unencodable(text, e).is_none());
+            let bytes = encode(text, e, LineEnding::Lf);
+            assert_eq!(decode_as(&bytes, e), text);
+        }
+        // Windows-1256 round-trips Arabic; Windows-1252 cannot hold it.
+        let bytes = encode(text, TextEncoding::Windows1256, LineEnding::Lf);
+        assert_eq!(bytes.len(), text.chars().count());
+        assert_eq!(decode_as(&bytes, TextEncoding::Windows1256), text);
+        assert_eq!(unencodable(text, TextEncoding::Windows1252), Some('ا'));
+        assert!(unencodable(text, TextEncoding::Windows1256).is_none());
     }
 }

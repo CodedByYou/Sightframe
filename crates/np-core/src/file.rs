@@ -19,6 +19,10 @@ pub enum FileError {
     },
     #[error("{0} looks like a binary file")]
     Binary(PathBuf),
+    #[error(
+        "Not saved: \"{ch}\" cannot be stored as {encoding}. Switch the encoding to UTF-8 (status bar) and save again."
+    )]
+    Unencodable { ch: char, encoding: &'static str },
 }
 
 impl FileError {
@@ -107,6 +111,12 @@ pub fn save_atomic(
     encoding: TextEncoding,
     line_ending: LineEnding,
 ) -> Result<(Vec<u8>, Option<DiskStamp>), FileError> {
+    if let Some(ch) = crate::encoding::unencodable(text, encoding) {
+        return Err(FileError::Unencodable {
+            ch,
+            encoding: encoding.label(),
+        });
+    }
     let bytes = encode(text, encoding, line_ending);
     let dir = path
         .parent()

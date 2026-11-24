@@ -11,7 +11,7 @@ mod file;
 mod labels;
 mod language;
 
-pub use encoding::{LineEnding, TextEncoding, decode, decode_as, encode};
+pub use encoding::{LineEnding, TextEncoding, decode, decode_as, encode, unencodable};
 pub use environment::{Environment, Risk, Segment, breadcrumb, detect_environment};
 pub use file::{DiskStamp, FileError, LoadedFile, clean_path, disk_stamp, load, save_atomic};
 pub use labels::{display_path, tab_labels};

@@ -7,7 +7,8 @@
 # server. For NotePad Pro alone, NOTEPADPRO_STARTUP_PROBE=1 prints exact
 # startup_ms / ready_ms. Run on the Windows machine:
 #   powershell -ExecutionPolicy Bypass -File scripts\bench-windows.ps1 -NotePadPro C:\path\notepadpro.exe -File C:\path\appsettings.json
-# Repeat with a big file (e.g. a 100 MB log) to see the difference grow.
+# Repeat with a big log (100 MB, 1.5 GB) to see the difference grow: NotePad Pro
+# opens logs over 8 MB in its large-file viewer, which reads only what is shown.
 param(
     [Parameter(Mandatory = $true)][string]$NotePadPro,
     [Parameter(Mandatory = $true)][string]$File,

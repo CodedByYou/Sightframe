@@ -26,8 +26,9 @@ No network access, no telemetry, no accounts.
 | **Themes & size** | NotePad Pro Light and Dark by default, following the system (the title bar follows the theme too), plus Catppuccin, Tokyo Night, Gruvbox, Solarized, Ayu, Everforest and Flexoki (NotePad Pro ▸ Theme…). Text size ⌘+ / ⌘− / ⌘0 or the status-bar size menu. Sidebar and side panel widths are resizable by dragging their edge. All remembered. |
 | **Windows integration** | NotePad Pro ▸ *Add to Explorer “Open with” menu* writes per-user registry entries (no admin): “Open with NotePad Pro” on files and folders, and NotePad Pro in “Open with” for `.config .json .xml .yaml .txt .ini .env .toml .log`. *Set as Default Editor…* opens Windows' Default apps page (Windows doesn't let apps make themselves default). |
 | **Calm UI** | Clicking the error/warning count in the status bar jumps to the next problem. The side panel only opens when you ask (a status-bar switch, a shortcut, or dropping a site folder, which opens the IIS check); its switches (Health, Keys, History, IIS) live in the status bar and its state is remembered. Word wrap defaults to *auto* (wraps when the editor is narrower than about 110 columns, whatever squeezes it), or pick on/off from the status bar. Encoding and line endings are menus that open upward, with *Reopen with encoding*. Go to line (Ctrl+G) is a small floating bar that jumps as you type. |
-| **Byte-exact saves** | UTF-8, UTF-8 BOM, UTF-16 LE/BE and Windows-1252 are detected and written back as found, CRLF/LF preserved, via write-to-temp-then-rename so a failed save never leaves half a config. Encoding and line ending are switchable in the status bar. |
+| **Byte-exact saves** | UTF-8, UTF-8 BOM, UTF-16 LE/BE, Windows-1252 and Windows-1256 (Arabic) are detected and written back as found (a file that is not UTF-8 opens as Windows-1256 on a Windows machine set to Arabic, else Windows-1252), CRLF/LF preserved, via write-to-temp-then-rename so a failed save never leaves half a config. Encoding and line ending are switchable in the status bar. A save that would lose characters (Arabic typed into a Windows-1252 file) is refused with a message instead of writing `&#1601;`-style codes. |
 | **Keys panel** | Every setting as a flat key path with its line, filterable; copy one or all as environment variables (`Logging__LogLevel__Default=Warning`) for IIS `environmentVariables` or Docker. |
+| **Large logs** | Files over 48 MB, and `.log`/`.txt` files over 8 MB, open in a read-only **large-file viewer** that never loads the file into memory: it keeps a small line index and reads only the lines on screen, so a 1.5 GB log shows its first page in ~0.2 s at ~130 MB of memory, and scrolls anywhere instantly (tested to line 30,000,000). Search (literal or regex, match case) takes ~0.25 s for all 11.8 M lines of a 1.5 GB log, with progress and Stop (keeps the hits found so far). It uses at most half the CPU cores and never more than 4, so it stays light on a production server; up to 5 million hits are kept (~230 MB peak when nearly every line matches). **Errors / Warnings** one-click filters, **Only matching** to show just hit lines, ↑↓ through hits, go to line, `50%` or `end`, **Follow** (like `tail -f`, survives log rotation), bookmarks, copy line, and **Open lines in editor** to pull the 20,000 lines around the selection into a normal tab. UTF-8 and UTF-16 logs, Arabic included; the file stays writable by IIS while open, and a log rotated by rename is picked up again. |
 | **IIS check** | For a site folder: finds the log folders (web.config `stdoutLogFile`, Serilog file sinks, NLog `fileName`), works out the app pool identity from `applicationHost.config`, checks NTFS write access with `icacls`, and gives you the exact fix commands. |
 
 ## Layout
@@ -79,14 +80,19 @@ Windows: `cargo build --release` produces `target\release\notepadpro.exe`
 Measured with `scripts/bench.sh` on an Apple-silicon MacBook (release build):
 time from process start to the first frame with the file shown, and peak memory.
 
-| File | Size | First frame (checks ready) | Peak memory |
-|---|---|---|---|
-| appsettings.json | 4 KB | ~140 ms (ready ~220 ms) | ~115 MB |
-| generated JSON | 26 MB | ~170 ms (ready ~1.2 s) | ~880 MB |
-| generated log | 102 MB | ~240 ms | ~920 MB |
+| File | Size | First frame (checks ready) | Peak memory | Search all lines |
+|---|---|---|---|---|
+| appsettings.json | 4 KB | ~135 ms (ready ~210 ms) | ~115 MB | |
+| generated JSON | 26 MB | ~165 ms (ready ~1–1.4 s) | ~830 MB | |
+| generated log (large-file viewer) | 102 MB | ~200 ms (indexed ~0.2 s) | ~120 MB | ~30 ms |
+| generated log (large-file viewer) | 1.5 GB | ~200 ms (indexed ~0.4 s) | ~130 MB | ~0.25 s |
 
 Health checks, key lists and folding for big files finish in the background
-after the first frame. There is no Windows Notepad comparison yet: run
+after the first frame. Logs and files over 48 MB open in the large-file viewer
+(see *Large logs* above); before it existed the 102 MB log took ~920 MB.
+Log numbers are with the file already in the OS cache (a 10-core Mac, search on
+4 threads); the first open after a reboot is limited by disk speed.
+`HUGE=1 scripts/bench.sh` adds the 1.5 GB case. There is no Windows Notepad comparison yet: run
 `scripts\bench-windows.ps1` on a Windows machine to time both side by side.
 
 ## Keys
@@ -130,5 +136,12 @@ Drop files or a site folder onto the window to open them.
   existing ones) or a missing JSON array.
 - The IIS manager (app pools, sites, start/stop/recycle) is planned in
   [docs/iis-manager-plan.md](docs/iis-manager-plan.md), not built yet.
-- Very large files (hundreds of MB) work but are not tuned; this is a config
-  editor, not a log viewer.
+- The large-file viewer is read-only. Editing a big JSON/XML file (tens of MB)
+  in the normal editor works but uses several hundred MB of memory, mostly the
+  editor's own per-line layout and highlighting.
+- The large-file viewer reads UTF-8 and UTF-16 only: a big log saved in
+  Windows-1256 shows its Arabic as garbled characters there (IIS writes UTF-8
+  logs by default). Arabic in the code font looks a little spaced out, since
+  every character gets the same width.
+- Search results in the large-file viewer are a snapshot: lines appended while
+  following are not added to the hit list until you search again.

@@ -54,6 +54,37 @@ impl Query {
             regex_mode: self.regex,
         })
     }
+    /// The same pattern for searching raw bytes (big files read in chunks,
+    /// without decoding every line).
+    pub fn compile_bytes(&self) -> Result<regex::bytes::Regex, String> {
+        if self.pattern.is_empty() {
+            return Err("Empty pattern".into());
+        }
+        let body = if self.regex {
+            self.pattern.clone()
+        } else {
+            regex::escape(&self.pattern)
+        };
+        let body = if self.whole_word {
+            format!(r"\b(?:{body})\b")
+        } else {
+            body
+        };
+        // Flags inline rather than on the builder, so they survive when the
+        // pattern is rebuilt from `as_str()` (UTF-16 files search decoded text).
+        let flags = if self.case_sensitive {
+            "(?mR)"
+        } else {
+            "(?miR)"
+        };
+        regex::bytes::RegexBuilder::new(&format!("{flags}(?:{body})"))
+            .size_limit(50 << 20)
+            .build()
+            .map_err(|e| match e {
+                regex::Error::Syntax(s) => s.lines().last().unwrap_or("Invalid regex").to_string(),
+                other => other.to_string(),
+            })
+    }
 }
 
 impl Matcher {

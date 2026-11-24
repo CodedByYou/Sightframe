@@ -9,6 +9,40 @@ use gpui_kit::*;
 use np_core::{DiskStamp, FileKind, LineEnding, LoadedFile, TextEncoding};
 use np_formats::{Entry, Report, Severity};
 
+/// Length plus a hash of a text, fed chunk by chunk so the editor's rope
+/// never has to be copied into one string to compare it with the disk.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Fingerprint {
+    len: usize,
+    hash: u64,
+}
+
+impl Fingerprint {
+    pub fn of_chunks<'a>(chunks: impl Iterator<Item = &'a str>) -> Self {
+        use std::hash::Hasher;
+        // SipHash with fixed keys: `write` is streaming, so chunk
+        // boundaries do not change the result.
+        let mut h = std::hash::DefaultHasher::new();
+        let mut len = 0;
+        for c in chunks {
+            len += c.len();
+            h.write(c.as_bytes());
+        }
+        Self {
+            len,
+            hash: h.finish(),
+        }
+    }
+
+    pub fn of_str(s: &str) -> Self {
+        Self::of_chunks(std::iter::once(s))
+    }
+
+    pub fn of_rope(rope: &gpui_kit::component::input::Rope) -> Self {
+        Self::of_chunks(rope.chunks())
+    }
+}
+
 pub struct Document {
     pub id: u64,
     pub path: Option<PathBuf>,
@@ -16,8 +50,9 @@ pub struct Document {
     pub encoding: TextEncoding,
     pub line_ending: LineEnding,
     pub mixed_line_endings: bool,
-    /// What is on disk (editor form), for dirty checks.
-    pub saved_text: String,
+    /// Length and hash of what is on disk (editor form), for dirty
+    /// checks without keeping a second full copy of the text.
+    pub saved: Fingerprint,
     pub saved_encoding: TextEncoding,
     pub saved_line_ending: LineEnding,
     pub dirty: bool,
@@ -39,7 +74,7 @@ pub struct Document {
 
 impl Document {
     pub fn new_untitled(id: u64, window: &mut Window, cx: &mut App) -> Self {
-        let editor = make_editor("", "text", window, cx);
+        let editor = make_editor(String::new(), "text", window, cx);
         Self {
             id,
             path: None,
@@ -47,7 +82,7 @@ impl Document {
             encoding: TextEncoding::Utf8,
             line_ending: LineEnding::native(),
             mixed_line_endings: false,
-            saved_text: String::new(),
+            saved: Fingerprint::of_str(""),
             saved_encoding: TextEncoding::Utf8,
             saved_line_ending: LineEnding::native(),
             dirty: false,
@@ -68,7 +103,8 @@ impl Document {
     pub fn from_loaded(id: u64, file: LoadedFile, window: &mut Window, cx: &mut App) -> Self {
         let kind = np_core::detect_kind(Some(&file.path), &file.text);
         let lang = np_core::highlight_language(Some(&file.path), kind);
-        let editor = make_editor(&file.text, lang, window, cx);
+        let saved = Fingerprint::of_str(&file.text);
+        let editor = make_editor(file.text, lang, window, cx);
         Self {
             id,
             path: Some(file.path),
@@ -76,7 +112,7 @@ impl Document {
             encoding: file.encoding,
             line_ending: file.line_ending,
             mixed_line_endings: file.mixed_line_endings,
-            saved_text: file.text,
+            saved,
             saved_encoding: file.encoding,
             saved_line_ending: file.line_ending,
             dirty: false,
@@ -107,9 +143,10 @@ impl Document {
     }
 
     pub fn recompute_dirty(&mut self, cx: &App) {
+        // Length first (free); hash only when the lengths agree.
         let text_changed = {
             let rope = self.editor.read(cx).text();
-            rope.len() != self.saved_text.len() || *rope != self.saved_text
+            rope.len() != self.saved.len || Fingerprint::of_rope(rope) != self.saved
         };
         self.dirty = text_changed
             || self.encoding != self.saved_encoding
@@ -134,8 +171,8 @@ impl Document {
     }
 
     /// Mark the current editor text as what is on disk.
-    pub fn mark_saved(&mut self, text: String, stamp: Option<DiskStamp>) {
-        self.saved_text = text;
+    pub fn mark_saved(&mut self, text: &str, stamp: Option<DiskStamp>) {
+        self.saved = Fingerprint::of_str(text);
         self.saved_encoding = self.encoding;
         self.saved_line_ending = self.line_ending;
         self.stamp = stamp;
@@ -180,12 +217,11 @@ impl Document {
 }
 
 pub fn make_editor(
-    text: &str,
+    text: String,
     language: &str,
     window: &mut Window,
     cx: &mut App,
 ) -> Entity<EditorState> {
-    let text = text.to_string();
     let language = language.to_string();
     cx.new(|cx| {
         EditorState::new(window, cx)
@@ -281,4 +317,29 @@ fn layer_hints(path: &Path, text: &str) -> Vec<np_formats::Issue> {
             ),
         })
         .collect()
+}
+
+#[cfg(test)]
+mod fingerprint_tests {
+    use super::Fingerprint;
+    use gpui_kit::component::input::Rope;
+
+    #[test]
+    fn rope_chunks_hash_like_the_whole_string() {
+        let text: String = (0..20_000)
+            .map(|i| format!("line {i} — ünïcödé {{\"k\": {i}}}\n"))
+            .collect();
+        let rope = Rope::from(text.as_str());
+        assert!(rope.chunks().count() > 1, "test needs several chunks");
+        assert_eq!(Fingerprint::of_rope(&rope), Fingerprint::of_str(&text));
+        let mut edited = text.clone();
+        edited.replace_range(10..11, "X");
+        assert_ne!(Fingerprint::of_str(&edited), Fingerprint::of_str(&text));
+        // Split points anywhere give the same result.
+        let (a, b) = text.split_at(12_345);
+        assert_eq!(
+            Fingerprint::of_chunks([a, b].into_iter()),
+            Fingerprint::of_str(&text)
+        );
+    }
 }

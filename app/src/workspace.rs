@@ -26,6 +26,8 @@ use crate::settings::Settings;
 pub enum TabItem {
     Doc(Document),
     Compare(CompareView),
+    /// Huge file in the read-only large-file viewer.
+    Log(crate::logview::LogView),
 }
 
 impl TabItem {
@@ -33,6 +35,7 @@ impl TabItem {
         match self {
             TabItem::Doc(d) => d.id,
             TabItem::Compare(c) => c.id,
+            TabItem::Log(l) => l.id,
         }
     }
 }
@@ -187,6 +190,7 @@ impl Workspace {
                 let _ = this.update(cx, |this, cx| {
                     this.refresh_track_status(cx);
                     this.refresh_folders(cx);
+                    this.log_tick(cx);
                     if std::mem::take(&mut this.settings_dirty) {
                         this.settings.save();
                     }
@@ -293,7 +297,7 @@ impl Workspace {
 
     // ----- lookup ----------------------------------------------------------------
 
-    fn alloc_id(&mut self) -> u64 {
+    pub(crate) fn alloc_id(&mut self) -> u64 {
         let id = self.next_id;
         self.next_id += 1;
         id
@@ -404,6 +408,19 @@ impl Workspace {
         if path.is_dir() {
             self.add_folder(path, cx);
             return None;
+        }
+        // Huge files go to the large-file viewer, never into memory.
+        if let Some(ix) = self
+            .tabs
+            .iter()
+            .position(|t| matches!(t, TabItem::Log(l) if l.path == path))
+        {
+            self.activate(ix, window, cx);
+            return Some(self.tabs[ix].id());
+        }
+        let len = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+        if crate::logview::should_open_as_large(&path, len) && self.doc_by_path(&path).is_none() {
+            return self.open_log_view(path, window, cx);
         }
         if let Some(id) = self.doc_by_path(&path).map(|d| d.id) {
             if let Some(ix) = self.index_of(id) {
@@ -586,17 +603,26 @@ impl Workspace {
                     .timer(Duration::from_millis(300))
                     .await;
             }
+            // Plain text has no health check, keys or folds: skip copying
+            // the whole text (it can be large) just to find nothing.
             let Ok(Some((kind, text, path))) = this.update(cx, |this, cx| {
-                this.doc(id).map(|d| (d.kind, d.text(cx), d.path.clone()))
+                this.doc(id).map(|d| {
+                    let text = (d.kind != FileKind::Other).then(|| d.text(cx));
+                    (d.kind, text, d.path.clone())
+                })
             }) else {
                 return;
             };
-            let (report, entries, folds) = cx
-                .background_spawn(async move {
-                    let (r, e) = document::analyze(kind, &text, path.as_deref());
-                    (r, e, document::fold_ranges(kind, &text))
-                })
-                .await;
+            let (report, entries, folds) = match text {
+                Some(text) => {
+                    cx.background_spawn(async move {
+                        let (r, e) = document::analyze(kind, &text, path.as_deref());
+                        (r, e, document::fold_ranges(kind, &text))
+                    })
+                    .await
+                }
+                None => (None, Vec::new(), Vec::new()),
+            };
             let _ = this.update(cx, |this, cx| {
                 if let Some(doc) = this.doc_mut(id) {
                     doc.report = report;
@@ -631,7 +657,9 @@ impl Workspace {
             }
         };
         doc.stamp = loaded.stamp;
-        if loaded.text == doc.saved_text && loaded.encoding == doc.saved_encoding {
+        if document::Fingerprint::of_str(&loaded.text) == doc.saved
+            && loaded.encoding == doc.saved_encoding
+        {
             return;
         }
         let dirty = doc.dirty;
@@ -661,7 +689,7 @@ impl Workspace {
         doc.encoding = loaded.encoding;
         doc.line_ending = loaded.line_ending;
         doc.mixed_line_endings = loaded.mixed_line_endings;
-        doc.mark_saved(loaded.text.clone(), loaded.stamp);
+        doc.mark_saved(&loaded.text, loaded.stamp);
         // Through the editor's edit path, so Undo brings back what was there.
         find::replace_whole_text(doc, loaded.text, window, cx);
     }
@@ -695,7 +723,7 @@ impl Workspace {
                 let text = np_core::decode_as(&bytes, encoding);
                 doc.encoding = encoding;
                 doc.saved_encoding = encoding;
-                doc.saved_text = text.clone();
+                doc.saved = document::Fingerprint::of_str(&text);
                 find::replace_whole_text(doc, text, window, cx);
             }
             Err(e) => self.notify_error(e.to_string(), window, cx),
@@ -784,7 +812,7 @@ impl Workspace {
         let text = doc.text(cx);
         match np_core::save_atomic(path, &text, doc.encoding, doc.line_ending) {
             Ok((bytes, stamp)) => {
-                doc.mark_saved(text, stamp);
+                doc.mark_saved(&text, stamp);
                 doc.mixed_line_endings = false;
                 self.snapshot(path, &bytes, Reason::Saved, None);
                 self.reload_history_list();
@@ -884,6 +912,14 @@ impl Workspace {
     }
 
     fn open_find(&mut self, replace: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(log) = self.active_log() {
+            let find = log.find.clone();
+            find.update(cx, |s, cx| {
+                s.focus(window, cx);
+                s.select_all(window, cx);
+            });
+            return;
+        }
         if self.active_doc().is_none() {
             return;
         }
@@ -1297,6 +1333,12 @@ impl Workspace {
 
     /// Re-run compares showing document `id` after it changed.
     fn refresh_compares_for(&mut self, id: u64, cx: &mut Context<Self>) {
+        let referenced = self.tabs.iter().any(|t| {
+            matches!(t, TabItem::Compare(c) if c.left.doc == Some(id) || c.right.doc == Some(id))
+        });
+        if !referenced {
+            return;
+        }
         let Some(text) = self.doc(id).map(|d| d.text(cx)) else {
             return;
         };
@@ -1767,6 +1809,17 @@ impl Workspace {
                 }
             }
             Some(TabItem::Compare(c)) => format!("Compare {} — NotePad Pro", c.file_name),
+            Some(TabItem::Log(l)) => format!(
+                "{} — {} — NotePad Pro (read-only)",
+                l.path
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_default(),
+                l.path
+                    .parent()
+                    .map(np_core::display_path)
+                    .unwrap_or_default()
+            ),
             None => "NotePad Pro".into(),
         };
         if title != self.window_title {
@@ -1814,6 +1867,7 @@ impl Render for Workspace {
             };
             let shown = self.tabs.iter().all(|t| match t {
                 TabItem::Doc(d) => d.path.is_none() || d.editor.read(cx).text().len() > 0,
+                TabItem::Log(l) => l.file.line_count() > 0 || l.file.is_empty(),
                 _ => true,
             });
             if shown {
@@ -1822,12 +1876,32 @@ impl Render for Workspace {
             let ready = shown
                 && self.tabs.iter().all(|t| match t {
                     TabItem::Doc(d) => d.kind == FileKind::Other || d.report.is_some(),
+                    TabItem::Log(l) => l.file.fully_indexed(),
                     _ => true,
                 });
+            // NOTEPADPRO_PROBE_SEARCH=<regex>: once ready, also time a search
+            // in the large-file viewer.
+            static SEARCH_AT: std::sync::OnceLock<f64> = std::sync::OnceLock::new();
+            let search = std::env::var("NOTEPADPRO_PROBE_SEARCH").ok();
+            let log_id = self.active_log().map(|l| l.id);
             if ready && !DONE.swap(true, std::sync::atomic::Ordering::SeqCst) {
                 println!("startup_ms={:.0}", FIRST.get().copied().unwrap_or(0.));
                 println!("ready_ms={:.0}", ms());
-                window.on_next_frame(|_, cx| cx.quit());
+                if let (Some(p), Some(id)) = (&search, log_id) {
+                    SEARCH_AT.get_or_init(ms);
+                    self.probe_log_search(id, p, window, cx);
+                } else {
+                    window.on_next_frame(|_, cx| cx.quit());
+                }
+            } else if let Some(start) = SEARCH_AT.get() {
+                match self.active_log() {
+                    Some(l) if !l.searching => {
+                        println!("search_ms={:.0}", ms() - start);
+                        println!("search_hits={}", l.hits.len());
+                        window.on_next_frame(|_, cx| cx.quit());
+                    }
+                    _ => window.request_animation_frame(),
+                }
             } else if !ready {
                 window.request_animation_frame();
             }
@@ -2056,7 +2130,7 @@ impl Render for Workspace {
                                             .flex_1()
                                             .min_w_0()
                                             .h_full()
-                                            .child(self.render_main(cx))
+                                            .child(self.render_main(window, cx))
                                             .children(self.render_find_bar(cx))
                                             .children(self.render_welcome(cx))
                                             .children(self.render_goto_bar(cx)),

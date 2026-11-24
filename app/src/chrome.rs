@@ -127,6 +127,7 @@ impl Workspace {
             .iter()
             .map(|t| match t {
                 TabItem::Doc(d) => d.path.as_deref(),
+                TabItem::Log(l) => Some(l.path.as_path()),
                 TabItem::Compare(_) => None,
             })
             .collect()
@@ -142,6 +143,16 @@ impl Workspace {
         let tabs = self.tabs.iter().enumerate().map(|(ix, t)| {
             let id = t.id();
             let (name, hint, dirty, icon, env) = match t {
+                TabItem::Log(l) => {
+                    let (name, folder) = labels[ix].clone();
+                    (
+                        name,
+                        folder,
+                        false,
+                        IconName::FileText,
+                        np_core::detect_environment(&l.path),
+                    )
+                }
                 TabItem::Doc(d) => {
                     let (name, folder) = labels[ix].clone();
                     let name = if name.is_empty() { d.file_name() } else { name };
@@ -235,6 +246,15 @@ impl Workspace {
         let mut compares = Vec::new();
         for (ix, t) in self.tabs.iter().enumerate() {
             match t {
+                TabItem::Log(l) => {
+                    if let Some(dir) = l.path.parent() {
+                        groups
+                            .entry(dir.display().to_string())
+                            .or_insert_with(|| (Some(dir.to_path_buf()), Vec::new()))
+                            .1
+                            .push(ix);
+                    }
+                }
                 TabItem::Doc(d) => match d.path.as_deref().and_then(Path::parent) {
                     Some(dir) => {
                         let key = dir.display().to_string();
@@ -253,6 +273,14 @@ impl Workspace {
             let t = &self.tabs[ix];
             let active = ix == self.active;
             let (name, dirty, icon) = match t {
+                TabItem::Log(l) => (
+                    l.path
+                        .file_name()
+                        .map(|n| n.to_string_lossy().into_owned())
+                        .unwrap_or_default(),
+                    false,
+                    IconName::FileText,
+                ),
                 TabItem::Doc(d) => (
                     d.file_name(),
                     d.dirty || d.conflict_on_disk,
@@ -446,11 +474,18 @@ impl Workspace {
                 .text_xs()
                 .text_color(theme.muted_foreground)
         };
-        let doc = match self.tabs.get(self.active)? {
-            TabItem::Doc(d) => d,
+        let (path, name) = match self.tabs.get(self.active)? {
+            TabItem::Doc(d) => (d.path.clone(), d.file_name()),
+            TabItem::Log(l) => (
+                Some(l.path.clone()),
+                l.path
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_default(),
+            ),
             TabItem::Compare(_) => return None,
         };
-        let Some(path) = doc.path.clone() else {
+        let Some(path) = path else {
             return Some(bar().child("Untitled — not saved yet").into_any_element());
         };
 
@@ -463,7 +498,6 @@ impl Workspace {
             .count();
         let segs = np_core::breadcrumb(&path);
         let decider = (hint_len > 0).then(|| segs.len().saturating_sub(1 + hint_len));
-        let name = doc.file_name();
         let siblings: Vec<(usize, String)> = self
             .tabs
             .iter()
@@ -852,8 +886,9 @@ impl Workspace {
         )
     }
 
-    pub(crate) fn render_main(&self, cx: &mut Context<Self>) -> AnyElement {
+    pub(crate) fn render_main(&self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         match self.tabs.get(self.active) {
+            Some(TabItem::Log(l)) => crate::logview::render_log(self, l, window, cx),
             Some(TabItem::Doc(d)) => Editor::new(&d.editor)
                 .context_menu(|menu, _, _| {
                     use gpui_kit::component::input::{Copy, Cut, Paste, SelectAll};
@@ -891,6 +926,17 @@ impl Workspace {
         let theme = cx.theme().clone();
         let mut bar = StatusBar::new();
         let Some(doc) = self.active_doc() else {
+            if let Some(l) = self.active_log() {
+                bar = bar.left(
+                    div()
+                        .text_xs()
+                        .text_color(theme.muted_foreground)
+                        .child(format!(
+                            "Large-file viewer · read-only · {}",
+                            l.file.encoding().label()
+                        )),
+                );
+            }
             return bar;
         };
         let open = self.settings.panel;

@@ -1057,11 +1057,10 @@ mod tests {
             back.contains("[ { \"Name\": \"File\", \"Args\": { \"path\": \"x\" } } ]"),
             "{back}"
         );
-        assert_eq!(
+        assert!(
             collapse_at("{\n  // c\n  \"a\": 1\n}", 3)
                 .unwrap_err()
-                .contains("comments"),
-            true
+                .contains("comments")
         );
         assert_eq!(collapse_at("{ }", 1).unwrap(), "{}");
         let folds = fold_ranges(&out);

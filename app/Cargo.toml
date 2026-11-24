@@ -19,6 +19,7 @@ np-history = { workspace = true }
 np-search = { workspace = true }
 np-iis = { workspace = true }
 np-track = { workspace = true }
+np-bigfile = { workspace = true }
 jiff = "1"
 serde = { workspace = true }
 serde_json = { workspace = true }

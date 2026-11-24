@@ -7,6 +7,7 @@ mod compare;
 mod document;
 mod extras;
 mod find;
+mod logview;
 mod panels;
 mod settings;
 mod theme;
