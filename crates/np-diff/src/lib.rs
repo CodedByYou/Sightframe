@@ -289,6 +289,28 @@ pub fn looks_secret(path: &str, value: &str) -> bool {
         || v.contains("sharedaccesskey=")
 }
 
+/// `value` (at `path`) with its secrets hidden. A connection string keeps
+/// everything but its secrets (`Server=sql01;Password=••••`), so two
+/// environments can still be told apart; anything else is hidden whole.
+pub fn mask_value(path: &str, value: &str) -> String {
+    let p = path.to_ascii_lowercase();
+    // `<add name=… connectionString=… providerName=…>`: only the string
+    // itself can hold a secret.
+    if p.contains("connectionstrings/") && p.ends_with("/@providername") {
+        return value.to_string();
+    }
+    let named_secret = ["password", "pwd", "secret", "token", "apikey", "api_key", "privatekey"]
+        .iter()
+        .any(|k| p.contains(k));
+    if !named_secret
+        && np_formats::connstr::looks_like(path, value)
+        && let Some(m) = np_formats::connstr::mask(value)
+    {
+        return m;
+    }
+    mask(value)
+}
+
 pub fn mask(value: &str) -> String {
     if value.is_empty() {
         String::new()
@@ -361,6 +383,16 @@ mod tests {
         assert!(looks_secret("ConnectionStrings:Default", "Server=x"));
         assert!(looks_secret("Jwt:Secret", "abc"));
         assert!(looks_secret("x", "Server=.;User Id=sa;Password=p"));
+        assert_eq!(
+            mask_value("ConnectionStrings:Main", "Server=.;User Id=sa;Password=\"p;q\""),
+            "Server=.;User Id=sa;Password=••••"
+        );
+        assert_eq!(mask_value("ConnectionStrings:Main", "Server=.;Password=p;q"), "••••••");
+        assert_eq!(mask_value("Auth:ApiKey", "a=b;c=d"), "••••••");
+        assert_eq!(
+            mask_value("configuration/connectionStrings/add[@name=M]/@providerName", "System.Data.SqlClient"),
+            "System.Data.SqlClient"
+        );
         assert!(!looks_secret("Logging:LogLevel:Default", "Warning"));
     }
 }

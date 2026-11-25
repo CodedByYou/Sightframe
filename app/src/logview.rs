@@ -19,8 +19,11 @@ use np_bigfile::{BigFile, Change};
 
 use crate::workspace::{TabItem, Workspace};
 
-/// Files bigger than this open in the log viewer instead of the editor.
+/// Files bigger than this open in the large-file viewer instead of the
+/// editor (which keeps per-line layout for the whole file).
 pub const LARGE_FILE_BYTES: u64 = 48 * 1024 * 1024;
+/// "Edit in editor" is offered up to this size (~1.3 GB of memory).
+pub const EDIT_LIMIT_BYTES: u64 = 64 * 1024 * 1024;
 /// `.log` files open in the viewer from this size (they are read, not edited).
 pub const LARGE_LOG_BYTES: u64 = 8 * 1024 * 1024;
 /// Search stops collecting after this many matching lines.
@@ -224,11 +227,14 @@ impl Workspace {
         view.indexing = true;
         let file = view.file.clone();
         view.index_task = cx.spawn(async move |this, cx| {
+            // Repaint the line count at most every 100 ms, and once at the end.
+            let mut painted = std::time::Instant::now();
             loop {
                 let f = file.clone();
                 let more = cx
                     .background_spawn(async move { f.index_more(32 << 20).unwrap_or(false) })
                     .await;
+                let repaint = !more || painted.elapsed() >= Duration::from_millis(100);
                 let alive = this.update(cx, |this, cx| {
                     if let Some(v) = this.log_mut(id)
                         && !more
@@ -239,8 +245,13 @@ impl Workspace {
                             v.scroll.scroll_to_item(last, ScrollStrategy::Bottom);
                         }
                     }
-                    cx.notify();
+                    if repaint {
+                        cx.notify();
+                    }
                 });
+                if repaint {
+                    painted = std::time::Instant::now();
+                }
                 if alive.is_err() || !more {
                     break;
                 }
@@ -391,6 +402,10 @@ impl Workspace {
                     }
                     Err(e) => v.search_error = Some(e.to_string()),
                 }
+                let found = v.hits.len();
+                if crate::workspace::probe_mode() {
+                    this.probe_search_done(found, cx);
+                }
                 cx.notify();
             });
         });
@@ -446,7 +461,6 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) {
         self.log_quick_filter(id, pattern, window, cx);
-        window.request_animation_frame();
     }
 
     fn log_quick_filter(
@@ -464,6 +478,25 @@ impl Workspace {
         let p = pattern.to_string();
         find.update(cx, |s, cx| s.set_value(p, window, cx));
         self.run_log_search(id, window, cx);
+    }
+
+    /// Replace the viewer tab with the whole file in the editor.
+    fn log_edit(&mut self, id: u64, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(path) = self.log_mut(id).map(|v| v.path.clone()) else {
+            return;
+        };
+        if let Some(v) = self.log_mut(id) {
+            v.cancel.store(true, Ordering::Relaxed);
+        }
+        let Some(doc) = self.open_path_as(path, true, window, cx) else {
+            return;
+        };
+        // The editor tab takes the viewer's place in the tab bar.
+        if let (Some(lix), Some(dix)) = (self.index_of(id), self.index_of(doc)) {
+            self.tabs.swap(lix, dix);
+            self.active = lix;
+        }
+        self.close_tab_id(id, window, cx);
     }
 
     /// Copy lines around the selection into a normal editor tab, for
@@ -624,6 +657,19 @@ pub fn render_log(
                     }
                 })),
         )
+        .when(v.file.len() <= EDIT_LIMIT_BYTES, |bar| {
+            let mb = (v.file.len() * 20) >> 20;
+            bar.child(
+                Button::new("log-edit")
+                    .label("Edit in editor")
+                    .xsmall()
+                    .ghost()
+                    .tooltip(format!(
+                        "Load the whole file into the editor to change it (uses about {mb} MB of memory)"
+                    ))
+                    .on_click(cx.listener(move |this, _, window, cx| this.log_edit(id, window, cx))),
+            )
+        })
         .child(
             Button::new("log-extract")
                 .label("Open lines in editor")
@@ -909,9 +955,10 @@ pub fn render_log(
     .font_family(mono)
     .text_size(font);
 
-    if v.searching || v.indexing {
-        window.request_animation_frame();
-    }
+    // No per-frame repaint while indexing or searching: both repaint on their own at most
+    // every ~100 ms. Asking for every frame (120 a second) made macOS grow the window's
+    // drawable pool to its maximum and keep it (~50 MB more than the editor).
+    let _ = window;
 
     v_flex()
         .size_full()

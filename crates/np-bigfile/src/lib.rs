@@ -440,7 +440,11 @@ impl BigFile {
                 .windows(2)
                 .map(|w| {
                     let (a, b) = (w[0], w[1]);
-                    scope.spawn(move || self.scan_range(re, a, b, limit, cancel, scanned))
+                    scope.spawn(move || {
+                        // Background priority: a search must not slow the server's sites.
+                        np_core::priority::lower_current_thread();
+                        self.scan_range(re, a, b, limit, cancel, scanned)
+                    })
                 })
                 .collect();
             handles

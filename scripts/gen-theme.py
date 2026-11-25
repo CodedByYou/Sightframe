@@ -67,6 +67,8 @@ def theme(name, mode, p):
       "editor.line_number": p["line_number"], "editor.active_line_number": p["fg_soft"], "editor.invisible": p["invisible"],
       "created": p["green"], "created.background": p["green_light"], "deleted": p["red"], "deleted.background": p["red_light"],
       "modified": p["yellow"], "modified.background": p["yellow_light"], "conflict": p["yellow"],
+      # Squiggles under problems in the editor (without these they were transparent).
+      "error": p["red"], "warning": p["yellow"], "info": p["accent"], "success": p["green"],
       "error.background": p["red_light"], "error.border": p["red"], "warning.background": p["yellow_light"],
       "warning.border": p["yellow"], "info.background": p["blue_light"], "info.border": p["accent"],
       "success.background": p["green_light"], "hint": p["muted_fg"], "hint.background": p["muted_bg"],

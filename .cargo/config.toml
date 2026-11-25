@@ -1,0 +1,9 @@
+# Windows: link the C runtime statically, so notepadpro.exe is one portable
+# file that runs on a bare server without the Visual C++ Redistributable.
+# (mimalloc's C code is compiled by the `cc` crate, which follows this flag
+# and builds with /MT.) Not yet verified on a Windows build machine.
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]
+
+[target.aarch64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]

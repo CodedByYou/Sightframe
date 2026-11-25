@@ -5,6 +5,9 @@
 #   scripts/bench.sh [work-dir]
 # HUGE=1 also generates and times a 1.5 GB log in the large-file viewer,
 # including a search for errors across the whole file.
+# COLD=1 clears the OS file cache (sudo purge, asks for your password once)
+# before every run, like the first launch after a reboot: the app binary,
+# fonts and the file all come from disk.
 set -eu
 cd "$(dirname "$0")/.."
 WORK="${1:-${TMPDIR:-/tmp}/notepadpro-bench}"
@@ -45,12 +48,14 @@ PY
 fi
 FILES="small.json big.json big.log"
 [ -f "$WORK/huge.log" ] && FILES="$FILES huge.log"
+if [ "${COLD:-}" = 1 ]; then sudo -v; fi
 printf '%-12s %6s %10s %10s %9s %s\n' file size startup ready peak_mem search
 for f in $FILES; do
   size=$(du -h "$WORK/$f" | cut -f1)
   for i in 1 2 3; do
     # Large logs open in the large-file viewer: also time the Errors search.
     case $f in *.log) search='(?i)\b(ERR|ERROR|FATAL|CRIT|CRITICAL|FAIL|FAILED)\b|Exception' ;; *) search= ;; esac
+    if [ "${COLD:-}" = 1 ]; then sync; sudo purge; sleep 2; fi
     out=$( { /usr/bin/time -l perl -e 'alarm 120; exec @ARGV' env NOTEPADPRO_STARTUP_PROBE=1 ${search:+NOTEPADPRO_PROBE_SEARCH="$search"} "$BIN" "$WORK/$f"; } 2>&1 ) || true
     sms=$(echo "$out" | sed -n 's/^search_ms=//p')
     ms=$(echo "$out" | sed -n 's/^startup_ms=//p')

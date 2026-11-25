@@ -1,0 +1,29 @@
+# cargo-deny: run `cargo deny check` before a release (docs/windows-release.md).
+# Not yet run: written before cargo-deny was installed here.
+
+[graph]
+targets = ["x86_64-pc-windows-msvc", "aarch64-pc-windows-msvc", "aarch64-apple-darwin"]
+
+[advisories]
+version = 2
+yanked = "deny"
+
+[licenses]
+version = 2
+allow = [
+  "MIT", "Apache-2.0", "Apache-2.0 WITH LLVM-exception", "BSD-2-Clause", "BSD-3-Clause",
+  "ISC", "Zlib", "Unlicense", "Unicode-3.0", "Unicode-DFS-2016", "MPL-2.0", "CC0-1.0", "BSL-1.0", "0BSD",
+]
+
+[bans]
+multiple-versions = "allow"
+# The app is offline: no HTTP clients, TLS stacks or async network runtimes.
+deny = [
+  { name = "reqwest" }, { name = "ureq" }, { name = "isahc" }, { name = "hyper" },
+  { name = "rustls" }, { name = "native-tls" }, { name = "openssl" }, { name = "openssl-sys" },
+  { name = "curl" }, { name = "curl-sys" },
+]
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"

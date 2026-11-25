@@ -2,6 +2,8 @@
 resolver = "2"
 members = ["app", "crates/*"]
 default-members = ["app"]
+# Patched third-party crates (see vendor/*/PATCHES.md): not ours to lint/test.
+exclude = ["vendor/gpui-base", "vendor/gpui-pre"]
 
 [workspace.package]
 version = "0.1.0"
@@ -17,6 +19,8 @@ np-diff = { path = "crates/np-diff" }
 np-history = { path = "crates/np-history" }
 np-search = { path = "crates/np-search" }
 np-iis = { path = "crates/np-iis" }
+np-iis-manager = { path = "crates/np-iis-manager" }
+np-grep = { path = "crates/np-grep" }
 np-track = { path = "crates/np-track" }
 np-bigfile = { path = "crates/np-bigfile" }
 thiserror = "2"
@@ -42,3 +46,15 @@ opt-level = 2
 lto = "thin"
 codegen-units = 4
 strip = true
+
+# Release optimizations with symbols and line tables, for allocation
+# profiles (scripts/alloc_profile.sh).
+[profile.profiling]
+inherits = "release"
+strip = false
+debug = "line-tables-only"
+
+# gpui-base with small fixes for big documents (vendor/gpui-base/PATCHES.md).
+[patch.crates-io]
+gpui-base = { path = "vendor/gpui-base" }
+gpui-pre = { path = "vendor/gpui-pre" }

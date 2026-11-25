@@ -222,12 +222,42 @@ fn render_health(ws: &Workspace, cx: &mut Context<Workspace>) -> AnyElement {
                         .min_w_0()
                         .gap_0p5()
                         .child(div().text_sm().child(issue.message.clone()))
+                        // Where: the key path or element path, then the line.
                         .child(
-                            div()
+                            h_flex()
+                                .gap_1p5()
+                                .flex_wrap()
                                 .text_xs()
                                 .text_color(theme.muted_foreground)
-                                .child(format!("Line {}, column {}", line + 1, col + 1)),
-                        ),
+                                .when_some(issue.path.clone(), |el, p| {
+                                    el.child(
+                                        div()
+                                            .px_1()
+                                            .rounded(px(3.))
+                                            .bg(theme.muted)
+                                            .font_family(theme.mono_font_family.clone())
+                                            .child(short_key(&p)),
+                                    )
+                                })
+                                .child(format!("line {}, column {}", line + 1, col + 1)),
+                        )
+                        // The second place (where an unclosed `{` or tag opened).
+                        .when_some(issue.related.clone(), |el, r| {
+                            let (rl, rc) = (r.line, r.column);
+                            el.child(
+                                div()
+                                    .id(("issue-related", i))
+                                    .text_xs()
+                                    .text_color(theme.link)
+                                    .cursor_pointer()
+                                    .hover(|s| s.underline())
+                                    .child(format!("→ line {}: {}", rl + 1, r.message))
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        cx.stop_propagation();
+                                        this.go_to(rl, rc, window, cx)
+                                    })),
+                            )
+                        }),
                 ),
         );
     }
@@ -279,6 +309,9 @@ fn render_keys(ws: &Workspace, _window: &mut Window, cx: &mut Context<Workspace>
     if doc.kind == FileKind::Other {
         return empty("Keys are listed for JSON and XML files.", cx).into_any_element();
     }
+    if doc.keys != crate::document::Keys::Built && !ws.keys_effective {
+        return empty("Reading keys…", cx).into_any_element();
+    }
     let filter = ws.keys_filter.read(cx).value().to_lowercase();
     let mask = ws.settings.mask_secrets;
     let is_json = doc.kind == FileKind::Json;
@@ -296,7 +329,7 @@ fn render_keys(ws: &Workspace, _window: &mut Window, cx: &mut Context<Workspace>
             let overrides = r.overrides.last().map(|(ix, old)| {
                 let who = view.layer_names.get(*ix).cloned().unwrap_or_default();
                 let old = if mask && np_diff::looks_secret(&r.path, old) {
-                    np_diff::mask(old)
+                    np_diff::mask_value(&r.path, old)
                 } else {
                     old.clone()
                 };
@@ -365,7 +398,7 @@ fn render_keys(ws: &Workspace, _window: &mut Window, cx: &mut Context<Workspace>
                     .map(|i| {
                         let r = &rows[i];
                         let shown = if r.secret && mask {
-                            np_diff::mask(&r.value)
+                            np_diff::mask_value(&r.path, &r.value)
                         } else {
                             r.value.clone()
                         };
@@ -375,7 +408,11 @@ fn render_keys(ws: &Workspace, _window: &mut Window, cx: &mut Context<Workspace>
                             format!("{} = {}", r.path, r.value)
                         };
                         let (line, file) = (r.line, r.file.clone());
+                        let conn = (r.file.is_none()
+                            && np_formats::connstr::looks_like(&r.path, &r.value))
+                        .then(|| r.path.clone());
                         let view = view.clone();
+                        let view_edit = view.clone();
                         h_flex()
                             .id(("key", i))
                             .w_full()
@@ -454,6 +491,22 @@ fn render_keys(ws: &Workspace, _window: &mut Window, cx: &mut Context<Workspace>
                                         ))
                                     }),
                             )
+                            .when_some(conn, |el, path| {
+                                el.child(
+                                    Button::new(("edit-conn", i))
+                                        .icon(IconName::Settings)
+                                        .ghost()
+                                        .xsmall()
+                                        .tooltip("Edit connection string")
+                                        .on_click(move |_, window, cx| {
+                                            cx.stop_propagation();
+                                            let path = path.clone();
+                                            view_edit.update(cx, |this, cx| {
+                                                this.edit_connection_string(Some(path), window, cx)
+                                            });
+                                        }),
+                                )
+                            })
                             .child(
                                 Button::new(("copy-key", i))
                                     .icon(IconName::Copy)
@@ -1191,7 +1244,7 @@ fn render_changes(
     let can_left = c.left.doc.is_some();
     let show = |path: &str, v: &str| {
         if mask && np_diff::looks_secret(path, v) {
-            np_diff::mask(v)
+            np_diff::mask_value(path, v)
         } else {
             v.to_string()
         }

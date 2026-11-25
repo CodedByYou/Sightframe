@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<appcmd>
+    <VDIR VDIR.NAME="Default Web Site/" APP.NAME="Default Web Site/" path="/" physicalPath="%SystemDrive%\inetpub\wwwroot" />
+    <VDIR VDIR.NAME="Default Web Site/aspnet_client" APP.NAME="Default Web Site/" path="/aspnet_client" physicalPath="%SystemDrive%\inetpub\wwwroot\aspnet_client" />
+    <VDIR VDIR.NAME="Default Web Site/reports-legacy/" APP.NAME="Default Web Site/reports-legacy" path="/" physicalPath="C:\inetpub\legacy\reports" />
+    <VDIR VDIR.NAME="Api/" APP.NAME="Api/" path="/" physicalPath="D:\sites\prod\Api" />
+    <VDIR VDIR.NAME="Api/v1/" APP.NAME="Api/v1" path="/" physicalPath="D:\sites\prod\Api-v1" />
+    <VDIR VDIR.NAME="Admin/" APP.NAME="Admin/" path="/" physicalPath="D:\sites\prod\Admin" />
+    <VDIR VDIR.NAME="Reports/" APP.NAME="Reports/" path="/" physicalPath="D:\sites\Reports" />
+    <VDIR VDIR.NAME="Api-Staging/" APP.NAME="Api-Staging/" path="/" physicalPath="D:\sites\staging\Api" />
+</appcmd>

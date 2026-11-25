@@ -28,6 +28,10 @@ pub enum TabItem {
     Compare(CompareView),
     /// Huge file in the read-only large-file viewer.
     Log(crate::logview::LogView),
+    /// IIS pools and sites (one at most).
+    Iis(crate::iis_ui::IisView),
+    /// Find in Folder (one at most).
+    Search(crate::folder_search::SearchView),
 }
 
 impl TabItem {
@@ -36,6 +40,8 @@ impl TabItem {
             TabItem::Doc(d) => d.id,
             TabItem::Compare(c) => c.id,
             TabItem::Log(l) => l.id,
+            TabItem::Iis(v) => v.id,
+            TabItem::Search(v) => v.id,
         }
     }
 }
@@ -65,7 +71,11 @@ pub struct Workspace {
     pub(crate) active: usize,
     next_id: u64,
     closed: Vec<PathBuf>,
+    /// Pending hand-back of freed memory after closing tabs (`schedule_memory_release`).
+    release_task: Task<()>,
     pub(crate) settings: Settings,
+    /// This machine has IIS (or the IIS demo is on): offer the IIS tab.
+    pub(crate) iis_available: bool,
     pub(crate) find: FindBar,
     pub(crate) goto: GoToBar,
     pub(crate) keys_filter: Entity<InputState>,
@@ -255,7 +265,9 @@ impl Workspace {
             active: 0,
             next_id: 1,
             closed: Vec::new(),
+            release_task: Task::ready(()),
             settings,
+            iis_available: crate::iis_ui::iis_available(),
             find,
             goto: GoToBar {
                 visible: false,
@@ -356,18 +368,28 @@ impl Workspace {
         &self,
         msg: impl Into<SharedString>,
         window: &mut Window,
-        cx: &mut App,
+        _cx: &mut App,
     ) {
-        window.push_notification(Notification::error(msg), cx);
+        // On the next frame: files opened at startup are opened while the window is
+        // still being built, before its notification layer exists (pushing then
+        // panicked, e.g. for a file with mixed line endings on the command line).
+        let note = Notification::error(msg);
+        window.on_next_frame(move |window, cx| window.push_notification(note, cx));
+        window.refresh();
     }
 
     pub(crate) fn notify_info(
         &self,
         msg: impl Into<SharedString>,
         window: &mut Window,
-        cx: &mut App,
+        _cx: &mut App,
     ) {
-        window.push_notification(Notification::info(msg), cx);
+        // On the next frame: files opened at startup are opened while the window is
+        // still being built, before its notification layer exists (pushing then
+        // panicked, e.g. for a file with mixed line endings on the command line).
+        let note = Notification::info(msg);
+        window.on_next_frame(move |window, cx| window.push_notification(note, cx));
+        window.refresh();
     }
 
     fn snapshot(&self, path: &Path, bytes: &[u8], reason: Reason, label: Option<String>) {
@@ -404,6 +426,18 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<u64> {
+        self.open_path_as(path, false, window, cx)
+    }
+
+    /// `in_editor`: load into the editor even if the file is big enough for
+    /// the large-file viewer ("Edit in editor").
+    pub(crate) fn open_path_as(
+        &mut self,
+        path: PathBuf,
+        in_editor: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<u64> {
         let path = np_core::clean_path(&path);
         if path.is_dir() {
             self.add_folder(path, cx);
@@ -414,12 +448,16 @@ impl Workspace {
             .tabs
             .iter()
             .position(|t| matches!(t, TabItem::Log(l) if l.path == path))
+            .filter(|_| !in_editor)
         {
             self.activate(ix, window, cx);
             return Some(self.tabs[ix].id());
         }
         let len = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
-        if crate::logview::should_open_as_large(&path, len) && self.doc_by_path(&path).is_none() {
+        if !in_editor
+            && crate::logview::should_open_as_large(&path, len)
+            && self.doc_by_path(&path).is_none()
+        {
             return self.open_log_view(path, window, cx);
         }
         if let Some(id) = self.doc_by_path(&path).map(|d| d.id) {
@@ -431,6 +469,7 @@ impl Workspace {
         match np_core::load(&path) {
             Ok(file) => {
                 self.snapshot(&path, &file.bytes, Reason::Opened, None);
+                self.adopt_interrupted_saves(&path, window, cx);
                 let mixed = file.mixed_line_endings;
                 let id = self.alloc_id();
                 let doc = Document::from_loaded(id, file, window, cx);
@@ -552,6 +591,7 @@ impl Workspace {
             self.closed.push(p.clone());
         }
         self.tabs.remove(ix);
+        self.schedule_memory_release(cx);
         if self.tabs.is_empty() {
             self.active = 0;
             self.new_file(window, cx);
@@ -572,8 +612,12 @@ impl Workspace {
         if let Some(doc) = self.doc_mut(id) {
             doc.recompute_dirty(cx);
             // Line numbers moved: our fold ranges are stale until the next
-            // analysis (the editor's own brace folding covers the gap).
+            // analysis (the editor's own brace folding covers the gap; with
+            // lazy JSON colouring there are briefly no fold arrows).
             doc.folds.clear();
+            if let Some(shared) = &doc.lazy_json {
+                shared.borrow_mut().clear();
+            }
             // Untitled tabs have no extension: pick JSON/XML from the content.
             if doc.path.is_none() && !doc.language_locked {
                 let kind = {
@@ -605,32 +649,72 @@ impl Workspace {
             }
             // Plain text has no health check, keys or folds: skip copying
             // the whole text (it can be large) just to find nothing.
-            let Ok(Some((kind, text, path))) = this.update(cx, |this, cx| {
+            let Ok(Some((kind, text, rope, path, keys))) = this.update(cx, |this, cx| {
+                // The key list (a string per setting) only while the Keys
+                // panel shows it.
+                let panel_open = !crate::opts::on(crate::opts::LAZY_KEYS)
+                    || this.settings.panel == Some(Panel::Keys);
                 this.doc(id).map(|d| {
-                    let text = (d.kind != FileKind::Other).then(|| d.text(cx));
-                    (d.kind, text, d.path.clone())
+                    let keys =
+                        panel_open || d.editor.read(cx).text().len() < document::LAZY_KEYS_BYTES;
+                    // JSON streams from the rope (a clone shares its nodes);
+                    // other kinds get a copy of the text.
+                    let stream = matches!(d.kind, FileKind::Json | FileKind::Yaml)
+                        && crate::opts::on(crate::opts::STREAM);
+                    let rope = stream.then(|| d.editor.read(cx).text().clone());
+                    let text = (d.kind != FileKind::Other && !stream).then(|| d.text(cx));
+                    (d.kind, text, rope, d.path.clone(), keys)
                 })
             }) else {
                 return;
             };
-            let (report, entries, folds) = match text {
-                Some(text) => {
+            let (report, entries, folds) = match (text, rope) {
+                (_, Some(rope)) => {
                     cx.background_spawn(async move {
-                        let (r, e) = document::analyze(kind, &text, path.as_deref());
+                        if kind == FileKind::Yaml {
+                            document::analyze_yaml_rope(&rope, keys)
+                        } else {
+                            document::analyze_json_rope(&rope, path.as_deref(), keys)
+                        }
+                    })
+                    .await
+                }
+                (Some(text), None) => {
+                    cx.background_spawn(async move {
+                        let (r, e) = document::analyze(kind, &text, path.as_deref(), keys);
                         (r, e, document::fold_ranges(kind, &text))
                     })
                     .await
                 }
-                None => (None, Vec::new(), Vec::new()),
+                (None, None) => (None, Vec::new(), Vec::new()),
             };
             let _ = this.update(cx, |this, cx| {
                 if let Some(doc) = this.doc_mut(id) {
                     doc.report = report;
                     doc.entries = entries;
+                    doc.keys = if keys {
+                        document::Keys::Built
+                    } else {
+                        document::Keys::Off
+                    };
+                    doc.analyzed += 1;
+                    if probe_mode() {
+                        // Deferred: the rest of this update runs first.
+                        cx.spawn(async move |this, cx| {
+                            let _ = this.update(cx, |this, cx| this.probe_analysis_done(id, cx));
+                        })
+                        .detach();
+                    }
                     doc.apply_diagnostics(cx);
                     // Our own fold ranges: braces *and* brackets for JSON,
                     // elements for XML, indentation for YAML. Applied (and
                     // re-applied after the highlighter) by `sync_folds`.
+                    if let Some(shared) = &doc.lazy_json {
+                        *shared.borrow_mut() = folds
+                            .iter()
+                            .map(|&(a, b)| gpui_kit::component::input::FoldRange::new(a, b))
+                            .collect();
+                    }
                     doc.folds = folds;
                 }
                 this.refresh_compares_for(id, cx);
@@ -689,6 +773,8 @@ impl Workspace {
         doc.encoding = loaded.encoding;
         doc.line_ending = loaded.line_ending;
         doc.mixed_line_endings = loaded.mixed_line_endings;
+        doc.disk_mixed = loaded.mixed_line_endings;
+        doc.lossy = loaded.lossy;
         doc.mark_saved(&loaded.text, loaded.stamp);
         // Through the editor's edit path, so Undo brings back what was there.
         find::replace_whole_text(doc, loaded.text, window, cx);
@@ -720,7 +806,8 @@ impl Workspace {
         let Some(path) = doc.path.clone() else { return };
         match std::fs::read(&path) {
             Ok(bytes) => {
-                let text = np_core::decode_as(&bytes, encoding);
+                let (text, lossy) = np_core::decode_as_checked(&bytes, encoding);
+                doc.lossy = lossy;
                 doc.encoding = encoding;
                 doc.saved_encoding = encoding;
                 doc.saved = document::Fingerprint::of_str(&text);
@@ -742,6 +829,7 @@ impl Workspace {
     pub(crate) fn set_line_ending(&mut self, eol: LineEnding, cx: &mut Context<Self>) {
         if let Some(d) = self.active_doc_mut() {
             d.line_ending = eol;
+            // For a mixed file this is a change: saving unifies them (`disk_mixed`).
             d.mixed_line_endings = false;
             d.recompute_dirty(cx);
         }
@@ -784,7 +872,10 @@ impl Workspace {
                             doc.path = Some(path.clone());
                             doc.refresh_kind(cx);
                         }
-                        this.write_doc(id, &path, window, cx);
+                        // Overwriting a file chosen in the dialog is what the user asked
+                        // for: no "changed since you opened it" question.
+                        let checks = SaveChecks { disk: false, ..SaveChecks::ALL };
+                        this.write_doc_checked(id, &path, checks, window, cx);
                         this.schedule_analyze(id, false, cx);
                     });
                 })
@@ -801,6 +892,65 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
+        self.write_doc_checked(id, path, SaveChecks::ALL, window, cx)
+    }
+
+    /// Save, first asking when that would overwrite a version someone else
+    /// wrote since the tab last read the file, or replace invalid bytes with
+    /// U+FFFD. Returns true when written now (false when it asked, or failed).
+    fn write_doc_checked(
+        &mut self,
+        id: u64,
+        path: &Path,
+        checks: SaveChecks,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(doc) = self.doc(id) else {
+            return false;
+        };
+        let name = doc.file_name();
+        let same_file = doc.path.as_deref() == Some(path);
+        let disk = np_core::disk_stamp(path);
+        // Nothing to write: the same bytes are on disk. Also keeps an untouched
+        // file with mixed line endings exactly as it is.
+        if same_file && !doc.dirty && !doc.conflict_on_disk && disk.is_some() && disk == doc.stamp {
+            return true;
+        }
+        // Changed on disk since this tab read it (the watcher may not have
+        // noticed yet, or the banner is still open).
+        let changed = same_file
+            && (doc.conflict_on_disk || (disk.is_some() && doc.stamp.is_some() && disk != doc.stamp));
+        let question = if checks.disk && changed {
+            Some((
+                SaveChecks { disk: false, ..checks },
+                format!("{name} was changed by another program since you opened it."),
+                "Saving replaces that version. It stays in History.",
+                "Overwrite",
+            ))
+        } else if checks.lossy && doc.lossy {
+            Some((
+                SaveChecks { lossy: false, ..checks },
+                format!("{name} has bytes that are not valid {}.", doc.encoding.label()),
+                "They are shown as \u{FFFD} and saving writes \u{FFFD} in their place. Reopen with another encoding (status bar) to keep them.",
+                "Save Anyway",
+            ))
+        } else {
+            None
+        };
+        if let Some((next, message, detail, yes)) = question {
+            let answer = window.prompt(PromptLevel::Warning, &message, Some(detail), &[yes, "Cancel"], cx);
+            let path = path.to_path_buf();
+            cx.spawn_in(window, async move |this, cx| {
+                if answer.await == Ok(0) {
+                    let _ = this.update_in(cx, |this, window, cx| {
+                        this.write_doc_checked(id, &path, next, window, cx);
+                    });
+                }
+            })
+            .detach();
+            return false;
+        }
         // Keep whatever is on disk right now (someone else may have changed
         // it in the last moments) before overwriting it.
         if let Ok(disk) = std::fs::read(path) {
@@ -814,6 +964,8 @@ impl Workspace {
             Ok((bytes, stamp)) => {
                 doc.mark_saved(&text, stamp);
                 doc.mixed_line_endings = false;
+                doc.disk_mixed = false;
+                doc.lossy = false;
                 self.snapshot(path, &bytes, Reason::Saved, None);
                 self.reload_history_list();
                 self.refresh_track_status(cx);
@@ -824,6 +976,50 @@ impl Workspace {
                 self.notify_error(format!("Could not save: {e}"), window, cx);
                 false
             }
+        }
+    }
+
+    /// A save of `path` that was cut short (crash, kill, power loss) may have
+    /// left the version being saved beside it. Move it into History, labelled,
+    /// and say so; the file itself is whole either way.
+    fn adopt_interrupted_saves(&mut self, path: &Path, window: &mut Window, cx: &mut Context<Self>) {
+        if probe_mode() {
+            return;
+        }
+        // Skip files written in the last 10 s: another window may be saving.
+        let stray = np_core::interrupted_saves(path, Duration::from_secs(10));
+        if stray.is_empty() {
+            return;
+        }
+        let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        let mut kept = 0;
+        for p in &stray {
+            let stored = match (&self.history, std::fs::read(p)) {
+                (Some(store), Ok(bytes)) => store
+                    .snapshot(path, &bytes, Reason::Manual, Some("Interrupted save".into()))
+                    .is_ok(),
+                _ => false,
+            };
+            if stored && std::fs::remove_file(p).is_ok() {
+                kept += 1;
+            }
+        }
+        if kept == stray.len() {
+            self.reload_history_list();
+            self.notify_info(
+                format!("A save of {name} was interrupted earlier. The version it was writing is in History (\"Interrupted save\")."),
+                window,
+                cx,
+            );
+        } else {
+            self.notify_error(
+                format!(
+                    "A save of {name} was interrupted earlier and left {} beside it. It may hold unsaved edits.",
+                    stray.iter().map(|p| p.display().to_string()).collect::<Vec<_>>().join(", ")
+                ),
+                window,
+                cx,
+            );
         }
     }
 
@@ -1037,6 +1233,85 @@ impl Workspace {
         if self.open_path(path, window, cx).is_some() {
             self.go_to(line, 0, window, cx);
         }
+    }
+
+    /// Large file: turn syntax colouring on after all (language menu).
+    pub(crate) fn enable_highlighting(&mut self, cx: &mut Context<Self>) {
+        let Some(doc) = self.active_doc_mut() else {
+            return;
+        };
+        doc.highlight_off = false;
+        doc.refresh_kind(cx);
+        cx.notify();
+    }
+
+    /// Recreate editors whose language moved away from lazily coloured JSON
+    /// (see `Document::rebuild_editor`). Text, cursor and dirty state are
+    /// kept; that tab's undo history starts afresh.
+    fn rebuild_editors(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let pending: Vec<(u64, &'static str)> = self
+            .tabs
+            .iter()
+            .filter_map(|t| match t {
+                TabItem::Doc(d) => d.rebuild_editor.map(|l| (d.id, l)),
+                _ => None,
+            })
+            .collect();
+        for (id, lang) in pending {
+            let Some(doc) = self.doc_mut(id) else {
+                continue;
+            };
+            let text = doc.text(cx);
+            let cursor = doc.editor.read(cx).cursor_position();
+            let editor = document::make_editor(text, lang, window, cx);
+            let doc = self.doc_mut(id).expect("doc");
+            doc.editor = editor.clone();
+            doc.lazy_json = None;
+            doc.rebuild_editor = None;
+            doc.soft_wrap = false;
+            doc._subscription =
+                Some(
+                    cx.subscribe_in(&editor, window, move |this, _, ev: &InputEvent, _, cx| {
+                        if let InputEvent::Change = ev {
+                            this.on_doc_changed(id, cx);
+                        }
+                    }),
+                );
+            if let Some(doc) = self.doc(id) {
+                doc.apply_diagnostics(cx);
+                find::move_cursor_quietly(&doc.editor, cursor, window, cx);
+            }
+        }
+    }
+
+    /// Build the active file's key list when the Keys panel shows it
+    /// (runs every frame; cheap unless there is work to start).
+    fn sync_keys(&mut self, cx: &mut Context<Self>) {
+        if self.settings.panel != Some(Panel::Keys) {
+            // Panel closed: big files drop their key list right away.
+            if !crate::opts::on(crate::opts::LAZY_KEYS) {
+                return;
+            }
+            for t in self.tabs.iter_mut() {
+                if let TabItem::Doc(d) = t
+                    && d.keys == document::Keys::Built
+                    && d.editor.read(cx).text().len() >= document::LAZY_KEYS_BYTES
+                {
+                    d.entries = Vec::new();
+                    d.keys = document::Keys::Off;
+                }
+            }
+            return;
+        }
+        let Some(doc) = self.active_doc_mut() else {
+            return;
+        };
+        if doc.kind == FileKind::Other || doc.keys != document::Keys::Off {
+            return;
+        }
+        doc.keys = document::Keys::Pending;
+        let id = doc.id;
+        self.schedule_analyze(id, false, cx);
     }
 
     /// Pick the language of the active tab (status bar menu).
@@ -1737,7 +2012,8 @@ impl Workspace {
     }
 
     fn sync_wrap(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let want = self.settings.effective_wrap(self.auto_wrap(window, cx));
+        let want = self.settings.effective_wrap(self.auto_wrap(window, cx))
+            || (probe_mode() && std::env::var_os("NOTEPADPRO_PROBE_WRAP").is_some());
         if let Some(d) = self.active_doc_mut()
             && d.soft_wrap != want
         {
@@ -1793,6 +2069,28 @@ impl Workspace {
     }
 
     fn update_title(&mut self, window: &mut Window) {
+        // Short like VS Code: the file name and the folder that tells it
+        // apart from other open files with the same name (or just its own
+        // folder); the full path is in the path bar.
+        let folder = |path: &Path| -> String {
+            let labels = np_core::tab_labels(&self.doc_paths());
+            self.tabs
+                .get(self.active)
+                .and_then(|_| labels.get(self.active))
+                .map(|(_, f)| f.clone())
+                .filter(|f| !f.is_empty())
+                .or_else(|| {
+                    path.parent()
+                        .and_then(|p| p.file_name())
+                        .map(|n| n.to_string_lossy().into_owned())
+                })
+                .unwrap_or_default()
+        };
+        let name_of = |path: &Path| {
+            path.file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_default()
+        };
         let title = match self.tabs.get(self.active) {
             Some(TabItem::Doc(d)) => {
                 let dirty = if d.dirty { "● " } else { "" };
@@ -1802,29 +2100,258 @@ impl Workspace {
                         np_core::detect_environment(p)
                             .map(|e| format!("[{}] ", e.badge()))
                             .unwrap_or_default(),
-                        d.file_name(),
-                        p.parent().map(np_core::display_path).unwrap_or_default()
+                        name_of(p),
+                        folder(p)
                     ),
                     None => format!("{dirty}Untitled — NotePad Pro"),
                 }
             }
             Some(TabItem::Compare(c)) => format!("Compare {} — NotePad Pro", c.file_name),
+            Some(TabItem::Iis(_)) => "IIS — NotePad Pro".to_string(),
+            Some(TabItem::Search(_)) => "Find in Folder — NotePad Pro".to_string(),
             Some(TabItem::Log(l)) => format!(
-                "{} — {} — NotePad Pro (read-only)",
-                l.path
-                    .file_name()
-                    .map(|n| n.to_string_lossy().into_owned())
-                    .unwrap_or_default(),
-                l.path
-                    .parent()
-                    .map(np_core::display_path)
-                    .unwrap_or_default()
+                "{} — {} (read-only) — NotePad Pro",
+                name_of(&l.path),
+                folder(&l.path)
             ),
             None => "NotePad Pro".into(),
         };
         if title != self.window_title {
             window.set_window_title(&title);
             self.window_title = title;
+        }
+    }
+}
+
+/// Probe: when the timed edit was made, and the analysis count before it.
+pub(crate) static PROBE_EDIT_AT: std::sync::OnceLock<(f64, u64)> = std::sync::OnceLock::new();
+/// Probe: when the timed search started.
+pub(crate) static PROBE_SEARCH_AT: std::sync::OnceLock<f64> = std::sync::OnceLock::new();
+
+/// Milliseconds since the process started.
+pub(crate) fn probe_ms() -> f64 {
+    crate::STARTED
+        .get()
+        .map(|t| t.elapsed().as_secs_f64() * 1000.)
+        .unwrap_or(0.)
+}
+
+/// Probe: type `left` more characters into `editor`, one per frame, then
+/// print the average time per keystroke (`NOTEPADPRO_PROBE_TYPE=N`).
+fn probe_type(
+    editor: Entity<gpui_kit::component::input::EditorState>,
+    left: usize,
+    total: usize,
+    start: std::time::Instant,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    if left == 0 {
+        let ms = start.elapsed().as_secs_f64() * 1000.;
+        println!("type_ms_per_key={:.1}", ms / total as f64);
+        return;
+    }
+    let key = std::time::Instant::now();
+    editor.update(cx, |s, cx| s.replace("x".to_string(), window, cx));
+    window.on_next_frame(move |window, cx| {
+        if total - left < 5 {
+            println!(
+                "key{}_ms={:.1}",
+                total - left + 1,
+                key.elapsed().as_secs_f64() * 1000.
+            );
+        }
+        window.refresh();
+        probe_type(editor, left - 1, total, start, window, cx);
+    });
+}
+
+impl Workspace {
+    /// Probe: an analysis finished. Ends a timed edit; timed here rather
+    /// than on the next frame, which macOS may delay for a background window.
+    pub(crate) fn probe_analysis_done(&mut self, id: u64, cx: &mut Context<Self>) {
+        let Some((start, before)) = PROBE_EDIT_AT.get().copied() else {
+            return;
+        };
+        if self.doc(id).is_some_and(|d| d.analyzed > before && d.dirty) {
+            println!("edit_ms={:.0}", probe_ms() - start);
+            Self::probe_finish(cx);
+        }
+    }
+
+    /// Probe: type one character into the active document and time it:
+    /// `key_ms` until the frame showing it is drawn (the editor does its
+    /// layout and colouring work while drawing; includes waiting for the
+    /// display's refresh), `edit_ms` until the health check, folds and keys
+    /// are redone (`probe_analysis_done`).
+    fn probe_edit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(TabItem::Doc(d)) = self.tabs.get(self.active) else {
+            return;
+        };
+        let editor = d.editor.clone();
+        PROBE_EDIT_AT.get_or_init(|| (probe_ms(), d.analyzed));
+        let t = std::time::Instant::now();
+        editor.update(cx, |s, cx| {
+            s.set_selected_range(1..1, cx);
+            s.replace(" ".to_string(), window, cx);
+        });
+        window.on_next_frame(move |window, _| {
+            window.refresh();
+            window.on_next_frame(move |_, _| {
+                println!("key_ms={:.1}", t.elapsed().as_secs_f64() * 1000.);
+            });
+        });
+    }
+
+    /// Probe (`NOTEPADPRO_PROBE_SAVE=1`, on a scratch copy): Save with no edits
+    /// must not touch the file; then add a line, Save, and compare the bytes on
+    /// disk with the text encoded as the file was (encoding, BOM, line endings).
+    fn probe_save(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(TabItem::Doc(d)) = self.tabs.get(self.active) else {
+            return Self::probe_finish(cx);
+        };
+        let (id, editor) = (d.id, d.editor.clone());
+        let Some(path) = d.path.clone() else {
+            return Self::probe_finish(cx);
+        };
+        let before = std::fs::read(&path).ok();
+        let stamp = np_core::disk_stamp(&path);
+        let ok = self.save_id(id, false, window, cx);
+        let untouched = std::fs::read(&path).ok() == before && np_core::disk_stamp(&path) == stamp;
+        println!("save_unchanged ok={ok} file_untouched={untouched}");
+
+        editor.update(cx, |s, cx| {
+            let end = s.text().len();
+            s.set_selected_range(end..end, cx);
+            s.replace("\nprobe line".to_string(), window, cx);
+        });
+        if let Some(d) = self.doc_mut(id) {
+            d.recompute_dirty(cx);
+        }
+        let ok = self.save_id(id, false, window, cx);
+        if let Some(d) = self.doc(id) {
+            let expected = np_core::encode(&d.text(cx), d.encoding, d.line_ending);
+            let on_disk = std::fs::read(&path).unwrap_or_default();
+            println!(
+                "save_edited ok={ok} bytes_match={} dirty_after={} encoding={} eol={}",
+                on_disk == expected,
+                d.dirty,
+                d.encoding.label(),
+                d.line_ending.label()
+            );
+        }
+        Self::probe_finish(cx);
+    }
+
+    /// After a tab closes, hand the freed memory back to the system (`platform_memory`).
+    /// The editor entity and its text are dropped a moment later, when gpui releases the
+    /// entity, hence the delay. Debounced: closing many tabs at once releases once.
+    pub(crate) fn schedule_memory_release(&mut self, cx: &mut Context<Self>) {
+        self.release_task = cx.spawn(async move |_, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(500))
+                .await;
+            // On the UI thread: the allocator returns the pages of the calling thread's
+            // heap, and the closed documents were freed there.
+            crate::platform_memory::release_free_memory();
+        });
+    }
+
+    /// Probe (`NOTEPADPRO_PROBE_CYCLES=N`): N times, let the open files settle, print
+    /// `open K`, close every tab, let it settle, print `closed K`, and reopen the same
+    /// files. Each line is followed by a 2 s pause so a script can read the memory
+    /// footprint at that point (`scripts/bench_tabs.py`).
+    fn probe_cycles(&mut self, n: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let files: Vec<PathBuf> = self
+            .tabs
+            .iter()
+            .filter_map(|t| match t {
+                TabItem::Doc(d) => d.path.clone(),
+                TabItem::Log(l) => Some(l.path.clone()),
+                _ => None,
+            })
+            .collect();
+        let say = |line: String| {
+            use std::io::Write;
+            println!("{line}");
+            let _ = std::io::stdout().flush();
+        };
+        cx.spawn_in(window, async move |this, cx| {
+            let executor = cx.background_executor().clone();
+            let wait = |ms: u64| executor.timer(Duration::from_millis(ms));
+            // NOTEPADPRO_PROBE_CYCLE_PAUSE_MS: how long to stay at each printed point
+            // (long enough for a heap profile, if wanted).
+            let pause: u64 = std::env::var("NOTEPADPRO_PROBE_CYCLE_PAUSE_MS")
+                .ok()
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(2500);
+            for k in 1..=n {
+                wait(3000).await;
+                say(format!("open {k}"));
+                wait(pause).await;
+                let _ = this.update_in(cx, |this, window, cx| {
+                    let ids: Vec<u64> = this.tabs.iter().map(TabItem::id).collect();
+                    for id in ids {
+                        this.remove_tab(id, window, cx);
+                    }
+                    // Reopening the same paths must not hit "reopen closed tab" state.
+                    this.closed.clear();
+                });
+                wait(3000).await;
+                let alive = this
+                    .update(cx, |_, cx| crate::probe_bidi::live_editors(cx))
+                    .unwrap_or(0);
+                say(format!("live-editors {alive}"));
+                say(format!("closed {k}"));
+                wait(pause).await;
+                if k < n {
+                    let files = files.clone();
+                    let _ = this.update_in(cx, |this, window, cx| {
+                        for f in files {
+                            this.open_path(f, window, cx);
+                        }
+                    });
+                }
+            }
+            say("holding".into());
+            let _ = this.update(cx, |_, cx| cx.quit());
+        })
+        .detach();
+    }
+
+    /// Probe: a large-file search finished.
+    pub(crate) fn probe_search_done(&mut self, hits: usize, cx: &mut Context<Self>) {
+        if let Some(start) = PROBE_SEARCH_AT.get().copied() {
+            println!("search_ms={:.0}", probe_ms() - start);
+            println!("search_hits={hits}");
+            Self::probe_finish(cx);
+        }
+    }
+
+    /// End of a probe run: quit, or with `NOTEPADPRO_PROBE_HOLD_MS` print
+    /// `holding` and stay open that long so retained memory can be read.
+    pub(crate) fn probe_finish(cx: &mut Context<Self>) {
+        static FINISHED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        if FINISHED.swap(true, std::sync::atomic::Ordering::SeqCst) {
+            return;
+        }
+        match std::env::var("NOTEPADPRO_PROBE_HOLD_MS")
+            .ok()
+            .and_then(|v| v.parse::<u64>().ok())
+        {
+            Some(ms) => {
+                println!("holding");
+                use std::io::Write;
+                let _ = std::io::stdout().flush();
+                cx.spawn(async move |_, cx| {
+                    cx.background_executor()
+                        .timer(Duration::from_millis(ms))
+                        .await;
+                    cx.update(|cx| cx.quit());
+                })
+                .detach();
+            }
+            None => cx.quit(),
         }
     }
 }
@@ -1880,34 +2407,184 @@ impl Render for Workspace {
                     _ => true,
                 });
             // NOTEPADPRO_PROBE_SEARCH=<regex>: once ready, also time a search
-            // in the large-file viewer.
-            static SEARCH_AT: std::sync::OnceLock<f64> = std::sync::OnceLock::new();
+            // in the large-file viewer (see `probe_search_done`).
+            // NOTEPADPRO_PROBE_EDIT=1: once ready, type one character and
+            // time until the health check, folds and keys are redone (see
+            // `probe_analysis_done`).
             let search = std::env::var("NOTEPADPRO_PROBE_SEARCH").ok();
             let log_id = self.active_log().map(|l| l.id);
             if ready && !DONE.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                // NOTEPADPRO_PROBE_PANEL=health|keys|history|iis: show that panel (screenshots).
+                if let Ok(p) = std::env::var("NOTEPADPRO_PROBE_PANEL") {
+                    let panel = match p.as_str() {
+                        "keys" => Panel::Keys,
+                        "history" => Panel::History,
+                        "iis" => Panel::Iis,
+                        _ => Panel::Health,
+                    };
+                    self.set_panel(Some(panel), cx);
+                }
                 println!("startup_ms={:.0}", FIRST.get().copied().unwrap_or(0.));
                 println!("ready_ms={:.0}", ms());
-                if let (Some(p), Some(id)) = (&search, log_id) {
-                    SEARCH_AT.get_or_init(ms);
-                    self.probe_log_search(id, p, window, cx);
-                } else {
-                    window.on_next_frame(|_, cx| cx.quit());
-                }
-            } else if let Some(start) = SEARCH_AT.get() {
-                match self.active_log() {
-                    Some(l) if !l.searching => {
-                        println!("search_ms={:.0}", ms() - start);
-                        println!("search_hits={}", l.hits.len());
-                        window.on_next_frame(|_, cx| cx.quit());
+                println!(
+                    "view={}",
+                    if log_id.is_some() { "viewer" } else { "editor" }
+                );
+                if let (Some(n), Some(TabItem::Doc(d))) = (
+                    std::env::var("NOTEPADPRO_PROBE_TYPE")
+                        .ok()
+                        .and_then(|v| v.parse::<usize>().ok()),
+                    self.tabs.get(self.active),
+                ) {
+                    let editor = d.editor.clone();
+                    editor.update(cx, |s, cx| s.set_selected_range(1..1, cx));
+                    // NOTEPADPRO_PROBE_TYPE_DELAY_MS: wait first (to attach a
+                    // sampler before the first keystroke).
+                    let delay = std::env::var("NOTEPADPRO_PROBE_TYPE_DELAY_MS")
+                        .ok()
+                        .and_then(|v| v.parse::<u64>().ok())
+                        .unwrap_or(0);
+                    if delay == 0 {
+                        probe_type(editor, n, n, std::time::Instant::now(), window, cx);
+                    } else {
+                        let handle = window.window_handle();
+                        cx.spawn(async move |_, cx| {
+                            cx.background_executor()
+                                .timer(Duration::from_millis(delay))
+                                .await;
+                            let _ = handle.update(cx, |_, window, cx| {
+                                probe_type(editor, n, n, std::time::Instant::now(), window, cx);
+                            });
+                        })
+                        .detach();
                     }
-                    _ => window.request_animation_frame(),
+                }
+                if std::env::var_os("NOTEPADPRO_PROBE_BIDI").is_some() {
+                    crate::probe_bidi::run(window, cx);
+                }
+                if let (Ok(spec), Some(TabItem::Doc(d))) = (
+                    std::env::var("NOTEPADPRO_PROBE_CLICKS"),
+                    self.tabs.get(self.active),
+                ) {
+                    // After the first layout has settled.
+                    let editor = d.editor.clone();
+                    cx.spawn_in(window, async move |_, cx| {
+                        cx.background_executor()
+                            .timer(Duration::from_millis(800))
+                            .await;
+                        let _ = cx.update(|window, cx| {
+                            crate::probe_bidi::clicks(editor, &spec, window, cx)
+                        });
+                    })
+                    .detach();
+                }
+                let edit = std::env::var_os("NOTEPADPRO_PROBE_EDIT").is_some();
+                if let (true, Some(TabItem::Doc(_))) = (edit, self.tabs.get(self.active)) {
+                    // Type 1 s after ready: a keystroke during the app's own
+                    // startup work (first frames, fonts) is slower and would
+                    // be measuring startup, not typing.
+                    cx.spawn_in(window, async move |this, cx| {
+                        cx.background_executor()
+                            .timer(Duration::from_millis(1000))
+                            .await;
+                        let _ = this.update_in(cx, |this, window, cx| this.probe_edit(window, cx));
+                    })
+                    .detach();
+                } else if let (Some(p), Some(id)) = (&search, log_id) {
+                    PROBE_SEARCH_AT.get_or_init(ms);
+                    self.probe_log_search(id, p, window, cx);
+                } else if let Ok(spec) = std::env::var("NOTEPADPRO_PROBE_FIND_FOLDER") {
+                    // "folder|query": run Find in Folder, print the summary when done.
+                    let (folder, query) = spec.split_once('|').unwrap_or((spec.as_str(), ""));
+                    self.open_folder_search(Some(PathBuf::from(folder)), window, cx);
+                    self.probe_folder_search(query.to_string(), window, cx);
+                } else if std::env::var_os("NOTEPADPRO_PROBE_IIS").is_some() {
+                    // Open the IIS tab (demo data) and select a pool, for screenshots.
+                    self.open_iis_manager(window, cx);
+                    if let Ok(pool) = std::env::var("NOTEPADPRO_PROBE_IIS") {
+                        cx.spawn_in(window, async move |this, cx| {
+                            cx.background_executor().timer(Duration::from_millis(300)).await;
+                            let _ = this.update_in(cx, |this, window, cx| {
+                                if let Some(v) = this.iis_view_mut() {
+                                    v.selected = Some(pool.clone());
+                                }
+                                // NOTEPADPRO_PROBE_IIS_STOP=1: stop it (no prompt; demo data only).
+                                if std::env::var_os("NOTEPADPRO_PROBE_IIS_STOP").is_some() {
+                                    this.iis_run(np_iis_manager::Action::StopPool, pool, window, cx);
+                                }
+                                cx.notify();
+                            });
+                        })
+                        .detach();
+                    }
+                    Self::probe_finish(cx);
+                } else if let Ok(path) = std::env::var("NOTEPADPRO_PROBE_CONNSTR") {
+                    // Open the connection-string editor (see connstr_ui::probe_drive).
+                    // `add:<saved name>`: add one from the library instead.
+                    if path == "library" {
+                        self.saved_connections(window, cx);
+                    } else if let Some(name) = path.strip_prefix("add:") {
+                        let saved = crate::connstr_ui::load_library()
+                            .into_iter()
+                            .find(|s| s.name == name);
+                        self.add_connection_string(saved, window, cx);
+                    } else {
+                        self.edit_connection_string((!path.is_empty()).then_some(path), window, cx);
+                    }
+                    cx.spawn_in(window, async move |this, cx| {
+                        cx.background_executor().timer(Duration::from_millis(400)).await;
+                        // Outside any workspace update, as typing and clicks would be.
+                        let _ = cx.update(crate::connstr_ui::probe_type);
+                        cx.background_executor().timer(Duration::from_millis(200)).await;
+                        let text = cx.update(crate::connstr_ui::probe_drive);
+                        println!("conn_text={:?}", text.ok().flatten());
+                        cx.background_executor().timer(Duration::from_millis(200)).await;
+                        let _ = this.update_in(cx, |this, window, cx| {
+                            if std::env::var_os("NOTEPADPRO_PROBE_CONNSTR_APPLY").is_some()
+                                && let Some(id) = this.active_doc().map(|d| d.id)
+                            {
+                                if let Some(d) = this.doc_mut(id) {
+                                    d.recompute_dirty(cx);
+                                }
+                                let ok = this.save_id(id, false, window, cx);
+                                println!("saved ok={ok}");
+                            }
+                            Self::probe_finish(cx);
+                        });
+                    })
+                    .detach();
+                } else if std::env::var_os("NOTEPADPRO_PROBE_SAVE").is_some() {
+                    self.probe_save(window, cx);
+                } else if let Some(n) = std::env::var("NOTEPADPRO_PROBE_CYCLES")
+                    .ok()
+                    .and_then(|v| v.parse::<usize>().ok())
+                {
+                    self.probe_cycles(n, window, cx);
+                } else {
+                    Self::probe_finish(cx);
                 }
             } else if !ready {
-                window.request_animation_frame();
+                // Look again in 50 ms (finishing indexing or analysis repaints anyway).
+                // Not every frame: asking for 120 frames a second grows the window's
+                // drawable pool, which would make the probe inflate what it measures.
+                static POLLING: std::sync::atomic::AtomicBool =
+                    std::sync::atomic::AtomicBool::new(false);
+                if !POLLING.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                    cx.spawn(async move |this, cx| {
+                        cx.background_executor()
+                            .timer(Duration::from_millis(50))
+                            .await;
+                        POLLING.store(false, std::sync::atomic::Ordering::SeqCst);
+                        let _ = this.update(cx, |_, cx| cx.notify());
+                    })
+                    .detach();
+                }
             }
         }
         self.sync_wrap(window, cx);
+        self.rebuild_editors(window, cx);
         self.sync_folds(cx);
+        self.sync_keys(cx);
         self.alert_deletions(window, cx);
         // The go-to bar is transient: clicking elsewhere dismisses it.
         if self.goto.visible && !self.goto.input.focus_handle(cx).is_focused(window) {
@@ -2000,6 +2677,17 @@ impl Render for Workspace {
                 cx.listener(|this, _: &ShowHistory, _, cx| this.toggle_panel(Panel::History, cx)),
             )
             .on_action(cx.listener(|this, _: &ShowIis, _, cx| this.toggle_panel(Panel::Iis, cx)))
+            .on_action(cx.listener(|this, _: &OpenIisManager, window, cx| this.open_iis_manager(window, cx)))
+            .on_action(cx.listener(|this, _: &FindInFolder, window, cx| this.open_folder_search(None, window, cx)))
+            .on_action(cx.listener(|this, _: &EditConnectionString, window, cx| {
+                this.edit_connection_string(None, window, cx)
+            }))
+            .on_action(cx.listener(|this, _: &AddConnectionString, window, cx| {
+                this.add_connection_string(None, window, cx)
+            }))
+            .on_action(cx.listener(|this, _: &SavedConnections, window, cx| {
+                this.saved_connections(window, cx)
+            }))
             .on_action(
                 cx.listener(|this, _: &ShowChanges, _, cx| this.toggle_panel(Panel::Changes, cx)),
             )
@@ -2145,4 +2833,17 @@ impl Render for Workspace {
             )
             .child(self.render_status(cx))
     }
+}
+
+/// Questions `write_doc_checked` still has to ask before saving.
+#[derive(Clone, Copy)]
+struct SaveChecks {
+    /// The file changed on disk since the tab read it.
+    disk: bool,
+    /// The text holds U+FFFD for bytes that were invalid.
+    lossy: bool,
+}
+
+impl SaveChecks {
+    const ALL: Self = Self { disk: true, lossy: true };
 }

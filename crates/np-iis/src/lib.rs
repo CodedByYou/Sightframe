@@ -385,7 +385,13 @@ pub fn fix_commands(folder: &Path, account: &str) -> String {
 pub fn run_icacls(folder: &Path) -> std::io::Result<String> {
     #[cfg(windows)]
     {
-        let out = std::process::Command::new("icacls").arg(folder).output()?;
+        use std::os::windows::process::CommandExt;
+        // A windowed app starting a console program: no console window flashing.
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let out = std::process::Command::new("icacls")
+            .arg(folder)
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()?;
         let text = String::from_utf8_lossy(&out.stdout).into_owned();
         if !out.status.success() {
             return Err(std::io::Error::other(format!(

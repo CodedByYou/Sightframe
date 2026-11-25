@@ -54,6 +54,11 @@ impl TextEncoding {
         TextEncoding::Windows1256,
     ];
 
+    /// A single-byte Windows code page (cannot store every character).
+    pub fn is_legacy(self) -> bool {
+        self.legacy().is_some()
+    }
+
     /// The single-byte code page behind a legacy encoding.
     fn legacy(self) -> Option<&'static encoding_rs::Encoding> {
         match self {
@@ -160,10 +165,14 @@ pub struct Decoded {
     /// True when the file mixed several line-ending styles. Saving normalises
     /// them to `line_ending`.
     pub mixed_line_endings: bool,
+    /// True when some bytes are not valid in `encoding` (bad UTF-8 after a
+    /// UTF-8 BOM, broken UTF-16) and were shown as U+FFFD. Saving would write
+    /// U+FFFD in their place, so the app asks first.
+    pub lossy: bool,
 }
 
 pub fn decode(bytes: &[u8]) -> Decoded {
-    let (raw, encoding) = decode_bytes(bytes);
+    let (raw, encoding, lossy) = decode_bytes(bytes);
     let (line_ending, mixed) = detect_line_ending(&raw);
     let text = normalize_newlines(&raw);
     Decoded {
@@ -171,33 +180,42 @@ pub fn decode(bytes: &[u8]) -> Decoded {
         encoding,
         line_ending,
         mixed_line_endings: mixed,
+        lossy,
     }
 }
 
 /// Decode `bytes` as `encoding` regardless of what detection would pick
 /// (for "Reopen with encoding"). A matching BOM is skipped.
 pub fn decode_as(bytes: &[u8], encoding: TextEncoding) -> String {
-    let raw = match encoding {
+    decode_as_checked(bytes, encoding).0
+}
+
+/// [`decode_as`], and whether some bytes were invalid (shown as U+FFFD).
+pub fn decode_as_checked(bytes: &[u8], encoding: TextEncoding) -> (String, bool) {
+    let (raw, lossy) = match encoding {
         TextEncoding::Utf8 | TextEncoding::Utf8Bom => {
-            String::from_utf8_lossy(bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(bytes))
-                .into_owned()
+            let body = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(bytes);
+            (String::from_utf8_lossy(body).into_owned(), std::str::from_utf8(body).is_err())
         }
-        TextEncoding::Utf16Le => encoding_rs::UTF_16LE
-            .decode_without_bom_handling(bytes.strip_prefix(&[0xFF, 0xFE]).unwrap_or(bytes))
-            .0
-            .into_owned(),
-        TextEncoding::Utf16Be => encoding_rs::UTF_16BE
-            .decode_without_bom_handling(bytes.strip_prefix(&[0xFE, 0xFF]).unwrap_or(bytes))
-            .0
-            .into_owned(),
-        TextEncoding::Windows1252 | TextEncoding::Windows1256 => encoding
-            .legacy()
-            .expect("legacy encoding")
-            .decode_without_bom_handling(bytes)
-            .0
-            .into_owned(),
+        TextEncoding::Utf16Le => {
+            let (t, bad) = encoding_rs::UTF_16LE
+                .decode_without_bom_handling(bytes.strip_prefix(&[0xFF, 0xFE]).unwrap_or(bytes));
+            (t.into_owned(), bad)
+        }
+        TextEncoding::Utf16Be => {
+            let (t, bad) = encoding_rs::UTF_16BE
+                .decode_without_bom_handling(bytes.strip_prefix(&[0xFE, 0xFF]).unwrap_or(bytes));
+            (t.into_owned(), bad)
+        }
+        TextEncoding::Windows1252 | TextEncoding::Windows1256 => {
+            let (t, bad) = encoding
+                .legacy()
+                .expect("legacy encoding")
+                .decode_without_bom_handling(bytes);
+            (t.into_owned(), bad)
+        }
     };
-    normalize_newlines(&raw)
+    (normalize_newlines(&raw), lossy)
 }
 
 /// Encode editor text (`\n` newlines) back into bytes.
@@ -243,28 +261,29 @@ pub fn encode(text: &str, encoding: TextEncoding, line_ending: LineEnding) -> Ve
     }
 }
 
-fn decode_bytes(bytes: &[u8]) -> (String, TextEncoding) {
+/// Text, encoding, and whether any bytes had to be replaced with U+FFFD.
+fn decode_bytes(bytes: &[u8]) -> (String, TextEncoding, bool) {
     if let Some(rest) = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]) {
-        return (
-            String::from_utf8_lossy(rest).into_owned(),
-            TextEncoding::Utf8Bom,
-        );
+        return match std::str::from_utf8(rest) {
+            Ok(text) => (text.to_owned(), TextEncoding::Utf8Bom, false),
+            Err(_) => (String::from_utf8_lossy(rest).into_owned(), TextEncoding::Utf8Bom, true),
+        };
     }
     if let Some(rest) = bytes.strip_prefix(&[0xFF, 0xFE]) {
-        let (text, _) = encoding_rs::UTF_16LE.decode_without_bom_handling(rest);
-        return (text.into_owned(), TextEncoding::Utf16Le);
+        let (text, lossy) = encoding_rs::UTF_16LE.decode_without_bom_handling(rest);
+        return (text.into_owned(), TextEncoding::Utf16Le, lossy);
     }
     if let Some(rest) = bytes.strip_prefix(&[0xFE, 0xFF]) {
-        let (text, _) = encoding_rs::UTF_16BE.decode_without_bom_handling(rest);
-        return (text.into_owned(), TextEncoding::Utf16Be);
+        let (text, lossy) = encoding_rs::UTF_16BE.decode_without_bom_handling(rest);
+        return (text.into_owned(), TextEncoding::Utf16Be, lossy);
     }
     match std::str::from_utf8(bytes) {
-        Ok(text) => (text.to_owned(), TextEncoding::Utf8),
+        Ok(text) => (text.to_owned(), TextEncoding::Utf8, false),
         Err(_) => {
             let encoding = TextEncoding::legacy_default();
             let enc = encoding.legacy().expect("legacy encoding");
-            let (text, _) = enc.decode_without_bom_handling(bytes);
-            (text.into_owned(), encoding)
+            let (text, lossy) = enc.decode_without_bom_handling(bytes);
+            (text.into_owned(), encoding, lossy)
         }
     }
 }
@@ -391,4 +410,115 @@ mod tests {
         assert_eq!(unencodable(text, TextEncoding::Windows1252), Some('ا'));
         assert!(unencodable(text, TextEncoding::Windows1256).is_none());
     }
+
+    /// Small deterministic generator (no extra dependency).
+    struct Rng(u64);
+    impl Rng {
+        fn next(&mut self) -> u64 {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            self.0
+        }
+        fn below(&mut self, n: usize) -> usize {
+            (self.next() % n as u64) as usize
+        }
+    }
+
+    /// Any bytes that decode without replacement characters and with one
+    /// line-ending style come back byte for byte.
+    #[test]
+    fn random_bytes_roundtrip_unless_lossy_or_mixed() {
+        let mut rng = Rng(0x9E37_79B9_7F4A_7C15);
+        let mut checked = 0;
+        for _ in 0..20_000 {
+            let len = rng.below(64);
+            let mut bytes: Vec<u8> = (0..len)
+                .map(|_| match rng.below(6) {
+                    0 => b'\r',
+                    1 => b'\n',
+                    2 => rng.next() as u8,
+                    _ => b'a' + rng.below(26) as u8,
+                })
+                .collect();
+            // Some start with each BOM.
+            let bom: &[u8] = match rng.below(5) {
+                0 => &[0xEF, 0xBB, 0xBF],
+                1 => &[0xFF, 0xFE],
+                2 => &[0xFE, 0xFF],
+                _ => &[],
+            };
+            bytes.splice(0..0, bom.iter().copied());
+            let d = decode(&bytes);
+            if d.lossy || d.mixed_line_endings {
+                continue;
+            }
+            checked += 1;
+            assert_eq!(encode(&d.text, d.encoding, d.line_ending), bytes, "{:?} {bytes:?}", d.encoding);
+        }
+        assert!(checked > 5_000, "only {checked} cases checked");
+    }
+
+    /// Generated text in every encoding × line ending, with and without a
+    /// final newline, Arabic and emoji included.
+    #[test]
+    fn every_encoding_and_line_ending_roundtrips() {
+        let lines = ["{", "  \"Name\": \"اختبار\",", "  \"Emoji\": \"🚀 café\"", "}"];
+        for enc in TextEncoding::ALL {
+            for eol in LineEnding::ALL {
+                for final_newline in [false, true] {
+                    let mut text = lines.join("\n");
+                    if final_newline {
+                        text.push('\n');
+                    }
+                    if unencodable(&text, enc).is_some() {
+                        // Legacy code pages: ASCII-only text.
+                        text = text.chars().filter(char::is_ascii).collect();
+                    }
+                    let bytes = encode(&text, enc, eol);
+                    let d = decode(&bytes);
+                    assert!(!d.lossy);
+                    if !enc.is_legacy() {
+                        assert_eq!(d.encoding, enc, "{eol:?}");
+                    }
+                    assert_eq!(d.line_ending, eol, "{enc:?}");
+                    assert_eq!(d.text, text);
+                    assert_eq!(encode(&d.text, d.encoding, d.line_ending), bytes);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn edge_files_roundtrip() {
+        for bytes in [
+            &b""[..],
+            b"\xEF\xBB\xBF",
+            b"\xFF\xFE",
+            b"\xFE\xFF",
+            b"\n",
+            b"\r\n",
+            b"\r",
+            b"no newline at end",
+            b"\r\n\r\n\r\n",
+            b"\xEF\xBB\xBF\r\n",
+        ] {
+            let d = decode(bytes);
+            assert!(!d.lossy && !d.mixed_line_endings, "{bytes:?}");
+            assert_eq!(encode(&d.text, d.encoding, d.line_ending), bytes, "{bytes:?}");
+        }
+    }
+
+    #[test]
+    fn invalid_bytes_are_flagged_lossy() {
+        // Bad UTF-8 after a UTF-8 BOM.
+        assert!(decode(b"\xEF\xBB\xBFa\xFFb").lossy);
+        // Odd-length UTF-16, and a lone surrogate.
+        assert!(decode(b"\xFF\xFEa\x00b").lossy);
+        assert!(decode(b"\xFF\xFE\x00\xD8a\x00").lossy);
+        // Legacy code pages decode every byte.
+        assert!(!decode(b"caf\xE9 \x81\x8D\x8F\x90\x9D").lossy);
+        assert!(!decode(b"\xEF\xBB\xBFok").lossy);
+    }
 }
+

@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<appcmd>
+    <WP WP.NAME="4812" APPPOOL.NAME="ApiPool" />
+    <WP WP.NAME="5120" APPPOOL.NAME="DefaultAppPool" />
+    <WP WP.NAME="6044" APPPOOL.NAME="ReportsPool" />
+</appcmd>

@@ -18,6 +18,8 @@ np-diff = { workspace = true }
 np-history = { workspace = true }
 np-search = { workspace = true }
 np-iis = { workspace = true }
+np-iis-manager = { workspace = true }
+np-grep = { workspace = true }
 np-track = { workspace = true }
 np-bigfile = { workspace = true }
 jiff = "1"
@@ -25,3 +27,12 @@ serde = { workspace = true }
 serde_json = { workspace = true }
 dirs = { workspace = true }
 regex = { workspace = true }
+# Global allocator: hands freed pages back to the OS (closed tabs), on macOS and Windows.
+mimalloc = { version = "0.1.52", default-features = false }
+libmimalloc-sys = { version = "0.1", default-features = false, features = ["extended"] }
+
+# Benchmark windows: click-through (app/src/main.rs `click_through`).
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = "0.6"
+raw-window-handle = "0.6"
+

@@ -11,7 +11,9 @@ use quick_xml::{
     events::{BytesStart, Event},
 };
 
-use crate::{Entry, Issue, LineIndex, Report, Severity};
+use std::ops::Range;
+
+use crate::{Entry, Issue, LineIndex, Related, Report, Severity};
 
 #[derive(Clone, Debug)]
 enum Ev {
@@ -45,18 +47,179 @@ struct Elem {
     offset: usize,
 }
 
-fn elem(e: &BytesStart, offset: usize) -> Result<Elem, String> {
+/// A well-formedness error: what, exactly where, and a second place that
+/// explains it.
+#[derive(Debug)]
+struct XmlError {
+    range: Range<usize>,
+    message: String,
+    related: Option<(Range<usize>, String)>,
+}
+
+impl XmlError {
+    fn at(offset: usize, message: impl Into<String>) -> Self {
+        XmlError {
+            range: offset..offset + 1,
+            message: message.into(),
+            related: None,
+        }
+    }
+
+    fn into_issue(self, src: &str, index: &LineIndex) -> Issue {
+        let (line, column) = index.position(self.range.start);
+        let range = self.range.start.min(src.len())..self.range.end.min(src.len());
+        Issue {
+            severity: Severity::Error,
+            line,
+            column,
+            range,
+            message: self.message,
+            related: self.related.map(|(r, message)| {
+                let (line, column) = index.position(r.start);
+                Box::new(Related {
+                    line,
+                    column,
+                    range: r,
+                    message,
+                })
+            }),
+            ..Default::default()
+        }
+    }
+}
+
+/// The word (attribute name or unquoted value) at or after `at` in `src`.
+fn word_at(src: &str, at: usize) -> Range<usize> {
+    let b = src.as_bytes();
+    let mut a = at.min(b.len());
+    while a < b.len() && matches!(b[a], b' ' | b'\t' | b'\r' | b'\n' | b'=') {
+        a += 1;
+    }
+    let mut e = a;
+    while e < b.len() && !matches!(b[e], b' ' | b'\t' | b'\r' | b'\n' | b'=' | b'/' | b'>' | b'"' | b'\'') {
+        e += 1;
+    }
+    a..e
+}
+
+/// The attribute name written just before `=` at or before `at`.
+fn name_before(src: &str, at: usize) -> Range<usize> {
+    let b = src.as_bytes();
+    let mut e = at.min(b.len());
+    while e > 0 && matches!(b[e - 1], b' ' | b'\t' | b'\r' | b'\n' | b'=') {
+        e -= 1;
+    }
+    let mut a = e;
+    while a > 0 && !matches!(b[a - 1], b' ' | b'\t' | b'\r' | b'\n' | b'<' | b'"' | b'\'') {
+        a -= 1;
+    }
+    a..e
+}
+
+/// Whether `s` (just after `&`) starts with a valid entity reference.
+fn valid_entity(s: &str) -> bool {
+    let Some(end) = s.find(';').filter(|&e| e <= 10) else {
+        return false;
+    };
+    let name = &s[..end];
+    matches!(name, "amp" | "lt" | "gt" | "quot" | "apos")
+        || name
+            .strip_prefix("#x")
+            .is_some_and(|h| !h.is_empty() && h.chars().all(|c| c.is_ascii_hexdigit()))
+        || name
+            .strip_prefix('#')
+            .is_some_and(|d| !d.is_empty() && d.chars().all(|c| c.is_ascii_digit()))
+}
+
+/// The first `&` in `src[range]` that is not a valid entity reference.
+fn bare_ampersand(src: &str, range: Range<usize>) -> Option<usize> {
+    let part = src.get(range.clone())?;
+    part.match_indices('&')
+        .find(|(i, _)| !valid_entity(&part[i + 1..]))
+        .map(|(i, _)| range.start + i)
+}
+
+fn elem(src: &str, e: &BytesStart, offset: usize, tag_end: usize) -> Result<Elem, XmlError> {
+    use quick_xml::events::attributes::AttrError;
     let name = String::from_utf8_lossy(e.name().as_ref()).into_owned();
     let mut attrs = Vec::new();
     let mut it = e.attributes();
     it.with_checks(true);
     for a in it {
-        let a = a.map_err(|err| format!("<{name}>: {err}"))?;
+        let a = a.map_err(|err| {
+            // quick-xml counts from the tag's name (just after `<`).
+            let abs = |p: usize| offset + 1 + p;
+            match err {
+                AttrError::UnquotedValue(p) => {
+                    let value = word_at(src, abs(p));
+                    let key = name_before(src, value.start);
+                    XmlError {
+                        message: format!(
+                            "The value of `{}` needs quotes: write {}=\"{}\"",
+                            &src[key.clone()],
+                            &src[key.clone()],
+                            &src[value.clone()]
+                        ),
+                        range: key.start..value.end,
+                        related: None,
+                    }
+                }
+                AttrError::ExpectedEq(p) => {
+                    let w = word_at(src, abs(p));
+                    let w = if w.is_empty() { name_before(src, abs(p)) } else { w };
+                    XmlError {
+                        message: format!(
+                            "Attribute `{}` has no value: write {}=\"…\"",
+                            &src[w.clone()],
+                            &src[w.clone()]
+                        ),
+                        range: w,
+                        related: None,
+                    }
+                }
+                AttrError::ExpectedValue(p) => {
+                    let key = name_before(src, abs(p));
+                    XmlError {
+                        message: format!("Attribute `{}` is missing its value after `=`", &src[key.clone()]),
+                        range: key,
+                        related: None,
+                    }
+                }
+                AttrError::ExpectedQuote(p, q) => {
+                    let key = name_before(src, abs(p));
+                    XmlError {
+                        message: format!(
+                            "The value of `{}` is missing its closing `{}`",
+                            &src[key.clone()],
+                            q as char
+                        ),
+                        range: key.start..(abs(p) + 1).min(src.len()),
+                        related: None,
+                    }
+                }
+                AttrError::Duplicated(p, prev) => {
+                    let w = word_at(src, abs(p));
+                    XmlError {
+                        message: format!("Attribute `{}` appears twice in <{name}>", &src[w.clone()]),
+                        range: w,
+                        related: Some((word_at(src, abs(prev)), "first here".into())),
+                    }
+                }
+            }
+        })?;
         let key = String::from_utf8_lossy(a.key.as_ref()).into_owned();
-        let value = a
-            .unescape_value()
-            .map(|v| v.into_owned())
-            .unwrap_or_else(|_| String::from_utf8_lossy(&a.value).into_owned());
+        let value = match a.unescape_value() {
+            Ok(v) => v.into_owned(),
+            Err(_) => {
+                let at = bare_ampersand(src, offset..tag_end).unwrap_or(offset);
+                return Err(XmlError::at(
+                    at,
+                    format!(
+                        "Unescaped `&` in the `{key}` value: write `&amp;`. IIS (HTTP 500.19) and .NET reject the file as it is"
+                    ),
+                ));
+            }
+        };
         attrs.push((key, value));
     }
     Ok(Elem {
@@ -82,16 +245,20 @@ impl Visitor for NoVisitor {}
 
 /// Walk the document, collecting events. Returns the first well-formedness
 /// error as `(offset, message)`.
-fn walk(src: &str, visitor: &mut dyn Visitor) -> Result<Vec<Ev>, (usize, String)> {
+fn walk(src: &str, visitor: &mut dyn Visitor) -> Result<Vec<Ev>, XmlError> {
     let mut reader = Reader::from_str(src);
     {
         let cfg = reader.config_mut();
         cfg.trim_text(false);
-        cfg.check_end_names = true;
+        // End tags are matched here, to say which element was left open.
+        cfg.check_end_names = false;
         cfg.check_comments = true;
     }
     let mut events = Vec::new();
-    let mut stack: Vec<(String, usize)> = Vec::new();
+    // Open elements: name and the range of the start tag.
+    let mut stack: Vec<(String, Range<usize>)> = Vec::new();
+    let index = LineIndex::new(src);
+    let line_of = |offset: usize| index.line(offset) + 1;
     let mut roots = 0usize;
     let mut text = String::new();
     let mut text_offset = 0usize;
@@ -119,8 +286,8 @@ fn walk(src: &str, visitor: &mut dyn Visitor) -> Result<Vec<Ev>, (usize, String)
         let event = match reader.read_event() {
             Ok(ev) => ev,
             Err(err) => {
-                let at = reader.error_position() as usize;
-                return Err((at.min(src.len()), err.to_string()));
+                let at = (reader.error_position() as usize).min(src.len());
+                return Err(read_error(src, at, &err, stack.last()));
             }
         };
         match &event {
@@ -135,7 +302,12 @@ fn walk(src: &str, visitor: &mut dyn Visitor) -> Result<Vec<Ev>, (usize, String)
                 }
                 let raw = s(&t);
                 if stack.is_empty() && !raw.trim().is_empty() {
-                    return Err((offset, "Text outside the root element".into()));
+                    let at = offset + (raw.len() - raw.trim_start().len());
+                    return Err(XmlError {
+                        range: at..at + raw.trim().len().min(80),
+                        message: "Text outside the root element".into(),
+                        related: None,
+                    });
                 }
                 text.push_str(&raw);
             }
@@ -157,38 +329,42 @@ fn walk(src: &str, visitor: &mut dyn Visitor) -> Result<Vec<Ev>, (usize, String)
                 events.push(Ev::CData(raw));
             }
             Event::Start(e) => {
-                let el = elem(&e, offset).map_err(|m| (offset, m))?;
+                let tag_end = reader.buffer_position() as usize;
+                let el = elem(src, &e, offset, tag_end)?;
                 if stack.is_empty() {
                     roots += 1;
                     if roots > 1 {
-                        return Err((
-                            offset,
-                            format!(
+                        return Err(XmlError {
+                            range: offset..tag_end,
+                            message: format!(
                                 "Second root element <{}>: an XML document has exactly one root",
                                 el.name
                             ),
-                        ));
+                            related: None,
+                        });
                     }
                 }
                 visitor.open(&el, false);
-                stack.push((el.name.clone(), offset));
+                stack.push((el.name.clone(), offset..tag_end));
                 events.push(Ev::Start {
                     raw: s(&e),
                     name: el.name,
                 });
             }
             Event::Empty(e) => {
-                let el = elem(&e, offset).map_err(|m| (offset, m))?;
+                let tag_end = reader.buffer_position() as usize;
+                let el = elem(src, &e, offset, tag_end)?;
                 if stack.is_empty() {
                     roots += 1;
                     if roots > 1 {
-                        return Err((
-                            offset,
-                            format!(
+                        return Err(XmlError {
+                            range: offset..tag_end,
+                            message: format!(
                                 "Second root element <{}>: an XML document has exactly one root",
                                 el.name
                             ),
-                        ));
+                            related: None,
+                        });
                     }
                 }
                 visitor.open(&el, true);
@@ -197,19 +373,104 @@ fn walk(src: &str, visitor: &mut dyn Visitor) -> Result<Vec<Ev>, (usize, String)
             }
             Event::End(e) => {
                 let name = s(e.name().as_ref());
+                let end_tag = offset..reader.buffer_position() as usize;
+                match stack.last() {
+                    Some((top, _)) if *top == name => {}
+                    Some((top, top_range)) => {
+                        // `</appSettings>` while `<add>` is open: that `<add>` was
+                        // never closed. Otherwise the end tag is misspelled.
+                        return Err(match stack.iter().rposition(|(n, _)| *n == name) {
+                            Some(k) => {
+                                let (open, open_range) = &stack[k + 1];
+                                XmlError {
+                                    range: open_range.clone(),
+                                    message: format!(
+                                        "<{open}> (line {}) is never closed: end it with `/>` or add `</{open}>` before `</{name}>` on line {}",
+                                        line_of(open_range.start),
+                                        line_of(end_tag.start)
+                                    ),
+                                    related: Some((end_tag, format!("`</{name}>` is reached here"))),
+                                }
+                            }
+                            None => XmlError {
+                                range: end_tag.clone(),
+                                message: format!(
+                                    "`</{name}>` does not match `<{top}>` (line {}): the names must be the same",
+                                    line_of(top_range.start)
+                                ),
+                                related: Some((top_range.clone(), format!("`<{top}>` is opened here"))),
+                            },
+                        });
+                    }
+                    None => {
+                        return Err(XmlError {
+                            range: end_tag,
+                            message: format!("`</{name}>` has no matching `<{name}>`"),
+                            related: None,
+                        });
+                    }
+                }
                 stack.pop();
                 visitor.close();
                 events.push(Ev::End { name });
             }
         }
     }
-    if let Some((name, offset)) = stack.last() {
-        return Err((*offset, format!("<{name}> is never closed")));
+    if let Some((name, range)) = stack.last() {
+        return Err(XmlError {
+            range: range.clone(),
+            message: format!(
+                "<{name}> (line {}) is never closed: add `</{name}>`",
+                line_of(range.start)
+            ),
+            related: Some((src.len()..src.len(), "the file ends here".into())),
+        });
     }
     if roots == 0 {
-        return Err((0, "No root element".into()));
+        return Err(XmlError::at(0, "No root element"));
     }
     Ok(events)
+}
+
+/// quick-xml's read errors in plain words, at the exact spot.
+fn read_error(
+    src: &str,
+    at: usize,
+    err: &quick_xml::Error,
+    open: Option<&(String, Range<usize>)>,
+) -> XmlError {
+    use quick_xml::errors::{Error, IllFormedError, SyntaxError};
+    let message = match err {
+        Error::Escape(_) | Error::IllFormed(IllFormedError::UnclosedReference) => {
+            let at = bare_ampersand(src, at.saturating_sub(64)..(at + 64).min(src.len())).unwrap_or(at);
+            return XmlError::at(
+                at,
+                "Unescaped `&` in text: write `&amp;`. IIS (HTTP 500.19) and .NET reject the file as it is",
+            );
+        }
+        Error::Syntax(SyntaxError::UnclosedTag) => "This tag is never finished: it needs a closing `>`".into(),
+        Error::Syntax(SyntaxError::UnclosedComment) => "This comment is never closed: it needs `-->`".into(),
+        Error::Syntax(SyntaxError::UnclosedCData) => "This CDATA section is never closed: it needs `]]>`".into(),
+        Error::Syntax(SyntaxError::UnclosedDoctype) => "The DOCTYPE is never closed: it needs `>`".into(),
+        Error::Syntax(SyntaxError::UnclosedPIOrXmlDecl) => {
+            "This `<?` declaration is never closed: it needs `?>`".into()
+        }
+        Error::IllFormed(IllFormedError::DoubleHyphenInComment) => "`--` is not allowed inside a comment".into(),
+        other => {
+            let text = other.to_string();
+            let text = text.strip_prefix("ill-formed document: ").unwrap_or(&text);
+            let mut c = text.chars();
+            match c.next() {
+                Some(f) => f.to_uppercase().collect::<String>() + c.as_str(),
+                None => text.to_string(),
+            }
+        }
+    };
+    let mut e = XmlError::at(at, message);
+    if let Some((name, range)) = open {
+        e.related = Some((range.clone(), format!("inside `<{name}>`")));
+    }
+    e
 }
 
 fn identity_attr(e: &Elem) -> Option<(&str, &str)> {
@@ -305,38 +566,77 @@ pub fn check(src: &str) -> Report {
         },
         empties: Vec::new(),
     };
-    match walk(src, &mut lints) {
-        Ok(_) => {
-            let issues = lints
-                .inner
-                .issues
-                .into_iter()
-                .map(|(severity, offset, message)| {
-                    let (line, column) = index.position(offset);
-                    Issue {
-                        severity,
-                        line,
-                        column,
-                        range: offset..offset + 1,
-                        message,
-                    }
-                })
-                .collect();
-            Report { issues }
-        }
-        Err((offset, message)) => {
-            let (line, column) = index.position(offset);
-            Report {
-                issues: vec![Issue {
-                    severity: Severity::Error,
+    let mut issues: Vec<Issue> = match walk(src, &mut lints) {
+        Ok(_) => lints
+            .inner
+            .issues
+            .into_iter()
+            .map(|(severity, offset, message)| {
+                let (line, column) = index.position(offset);
+                Issue {
+                    severity,
                     line,
                     column,
-                    range: offset..(offset + 1).min(src.len()),
+                    // The whole start tag the lint is about.
+                    range: tag_range(src, offset),
                     message,
-                }],
+                    ..Default::default()
+                }
+            })
+            .collect(),
+        Err(e) => vec![e.into_issue(src, &index)],
+    };
+    let offsets: Vec<usize> = issues.iter().map(|i| i.range.start).collect();
+    for (issue, path) in issues.iter_mut().zip(element_paths(src, &offsets)) {
+        issue.path = path;
+    }
+    Report { issues }
+}
+
+/// For each offset, the elements around it, written like the Keys panel's
+/// paths: `configuration/appSettings/add[@key=Env]`. One lenient pass.
+fn element_paths(src: &str, offsets: &[usize]) -> Vec<Option<String>> {
+    let mut order: Vec<usize> = (0..offsets.len()).collect();
+    order.sort_by_key(|&i| offsets[i]);
+    let mut out = vec![None; offsets.len()];
+    let mut next = 0;
+    let mut reader = Reader::from_str(src);
+    reader.config_mut().check_end_names = false;
+    let mut stack: Vec<String> = Vec::new();
+    let label = |e: &BytesStart| {
+        let name = String::from_utf8_lossy(e.name().as_ref()).into_owned();
+        let id = e.attributes().flatten().find_map(|a| {
+            let k = String::from_utf8_lossy(a.key.as_ref()).into_owned();
+            ["key", "name", "path", "fileExtension", "id"]
+                .contains(&k.as_str())
+                .then(|| format!("[@{k}={}]", String::from_utf8_lossy(&a.value)))
+        });
+        name + &id.unwrap_or_default()
+    };
+    loop {
+        let start = reader.buffer_position() as usize;
+        while next < order.len() && offsets[order[next]] <= start {
+            out[order[next]] = (!stack.is_empty()).then(|| stack.join("/"));
+            next += 1;
+        }
+        if next >= order.len() {
+            break;
+        }
+        match reader.read_event() {
+            Ok(Event::Start(e)) => stack.push(label(&e)),
+            Ok(Event::End(_)) => {
+                stack.pop();
             }
+            Ok(Event::Eof) | Err(_) => break,
+            _ => {}
         }
     }
+    // At or after an error, or the end: the elements still open.
+    while next < order.len() {
+        out[order[next]] = (!stack.is_empty()).then(|| stack.join("/"));
+        next += 1;
+    }
+    out
 }
 
 /// Keeps the lint frame stack balanced: `walk` calls `close` for both empty
@@ -363,16 +663,7 @@ impl Visitor for LintAdapter<'_> {
 /// Re-indent with `indent`, keeping comments, CDATA, the declaration,
 /// attribute order and quoting. Elements holding only text stay on one line.
 pub fn format(src: &str, indent: &str) -> Result<String, Issue> {
-    let events = walk(src, &mut NoVisitor).map_err(|(offset, message)| {
-        let (line, column) = LineIndex::new(src).position(offset);
-        Issue {
-            severity: Severity::Error,
-            line,
-            column,
-            range: offset..offset + 1,
-            message,
-        }
-    })?;
+    let events = walk(src, &mut NoVisitor).map_err(|e| e.into_issue(src, &LineIndex::new(src)))?;
 
     let mut out = String::with_capacity(src.len() + src.len() / 4);
     let mut depth = 0usize;
@@ -458,16 +749,7 @@ pub fn flatten(src: &str) -> Result<Vec<Entry>, Issue> {
         out: Vec::new(),
         elements: Vec::new(),
     };
-    walk(src, &mut f).map_err(|(offset, message)| {
-        let (line, column) = index.position(offset);
-        Issue {
-            severity: Severity::Error,
-            line,
-            column,
-            range: offset..offset + 1,
-            message,
-        }
-    })?;
+    walk(src, &mut f).map_err(|e| e.into_issue(src, &index))?;
     Ok(f.out)
 }
 
@@ -686,7 +968,7 @@ fn flatten_with_elements(src: &str) -> Result<(Vec<Entry>, Vec<ElementTag>), Str
         out: Vec::new(),
         elements: Vec::new(),
     };
-    walk(src, &mut f).map_err(|(_, m)| m)?;
+    walk(src, &mut f).map_err(|e| e.message)?;
     Ok((f.out, f.elements))
 }
 
@@ -928,4 +1210,65 @@ mod tests {
             .unwrap();
         assert_eq!(env.line, 4);
     }
+
+    fn first(src: &str) -> Issue {
+        check(src).issues.into_iter().next().expect("an issue")
+    }
+
+    #[test]
+    fn misspelled_end_tag_points_at_both_tags() {
+        let src = "<configuration>\n  <system.webServer>\n    <handlers>\n      <add name=\"x\" />\n    </handler>\n  </system.webServer>\n</configuration>\n";
+        let i = first(src);
+        assert_eq!(&src[i.range.clone()], "</handler>");
+        assert!(i.message.contains("`<handlers>` (line 3)"), "{}", i.message);
+        assert_eq!(i.path.as_deref(), Some("configuration/system.webServer/handlers"));
+        let r = i.related.unwrap();
+        assert_eq!(&src[r.range.clone()], "<handlers>");
+    }
+
+    #[test]
+    fn unclosed_element_is_the_one_blamed() {
+        let src = "<configuration>\n  <appSettings>\n    <add key=\"A\" value=\"1\">\n  </appSettings>\n</configuration>\n";
+        let i = first(src);
+        assert_eq!(&src[i.range.clone()], "<add key=\"A\" value=\"1\">");
+        assert!(i.message.starts_with("<add> (line 3) is never closed"), "{}", i.message);
+        assert_eq!(&src[i.related.unwrap().range], "</appSettings>");
+        let src = "<configuration>\n  <appSettings>\n";
+        let i = first(src);
+        assert_eq!(&src[i.range.clone()], "<appSettings>");
+        assert_eq!(i.related.unwrap().message, "the file ends here");
+    }
+
+    #[test]
+    fn attribute_mistakes_are_pinpointed() {
+        let src = "<configuration>\n  <appSettings>\n    <add key=\"A\" value=1 />\n  </appSettings>\n</configuration>\n";
+        let i = first(src);
+        assert_eq!(&src[i.range.clone()], "value=1");
+        assert_eq!(i.message, "The value of `value` needs quotes: write value=\"1\"");
+        let src = "<c><add key=\"A\" key=\"B\" /></c>";
+        let i = first(src);
+        assert!(i.message.contains("`key` appears twice"), "{}", i.message);
+        assert!(i.related.is_some());
+    }
+
+    #[test]
+    fn unescaped_ampersand_is_an_error_at_the_ampersand() {
+        let src = "<configuration>\n  <connectionStrings>\n    <add name=\"M\" connectionString=\"a=1&b=2\" />\n  </connectionStrings>\n</configuration>\n";
+        let i = first(src);
+        assert_eq!(i.severity, Severity::Error);
+        assert_eq!(&src[i.range.clone()], "&");
+        assert!(i.message.contains("`connectionString`"), "{}", i.message);
+        assert_eq!(i.path.as_deref(), Some("configuration/connectionStrings"));
+        // Escaped is fine.
+        assert!(check("<c><add v=\"a=1&amp;b=2&#38;c&#x26;\" /></c>").issues.is_empty());
+    }
+
+    #[test]
+    fn lint_warnings_cover_the_whole_tag_with_a_path() {
+        let src = "<configuration>\n  <appSettings>\n    <add key=\"A\" value=\"1\" />\n    <add key=\"a\" value=\"2\" />\n  </appSettings>\n</configuration>\n";
+        let i = first(src);
+        assert_eq!(&src[i.range.clone()], "<add key=\"a\" value=\"2\" />");
+        assert_eq!(i.path.as_deref(), Some("configuration/appSettings"));
+    }
 }
+

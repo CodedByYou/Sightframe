@@ -1181,6 +1181,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "cty"
+version = "0.2.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b365fabc795046672053e29c954733ec3b05e4be654ab130fe8f1f94d7051f35"
+
+[[package]]
 name = "data-url"
 version = "0.3.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2021,8 +2027,6 @@ dependencies = [
 [[package]]
 name = "gpui-base"
 version = "0.11.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "604d277dd339c63d13a3016d22a84622cc7511fdfd8e88573c0709088ede3500"
 dependencies = [
  "aho-corasick",
  "anyhow",
@@ -2481,8 +2485,6 @@ dependencies = [
 [[package]]
 name = "gpui-pre"
 version = "0.3.14"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ab22c23c1304a0b3f34f64568f59a4ce2abbfab3727273a90c66b37924d31089"
 dependencies = [
  "accesskit",
  "anyhow",
@@ -2985,6 +2987,43 @@ checksum = "e20f99e46474f56bd905c56e817ebddcf377a611f94c53ac4649e4d3fa3c0cd0"
 dependencies = [
  "arraydeque",
  "smallvec",
+]
+
+[[package]]
+name = "grep-matcher"
+version = "0.1.10"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2749f3ee57cd8e3ec525b1e7767303128ee83bd19b3ea2e878e3be793f6484c3"
+dependencies = [
+ "memchr",
+]
+
+[[package]]
+name = "grep-regex"
+version = "0.1.15"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a0697a1fa79c8bcd1c86afa18d7361963e80bc47f0b6e75c24d420ad3aadcc07"
+dependencies = [
+ "bstr",
+ "grep-matcher",
+ "log",
+ "regex-automata",
+ "regex-syntax",
+]
+
+[[package]]
+name = "grep-searcher"
+version = "0.1.18"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "10863a5777b86c61ef2b19bd5f34b9983d5093af1758c7f88036e88c3134bf28"
+dependencies = [
+ "bstr",
+ "encoding_rs",
+ "encoding_rs_io",
+ "grep-matcher",
+ "log",
+ "memchr",
+ "memmap2",
 ]
 
 [[package]]
@@ -3837,6 +3876,16 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b6d2cec3eae94f9f509c767b45932f1ada8350c4bdb85af2fcab4a3c14807981"
 
 [[package]]
+name = "libmimalloc-sys"
+version = "0.1.49"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6a45a52f43e1c16f667ccfe4dd8c85b7f7c204fd5e3bf46c5b0db9a5c3c0b8e9"
+dependencies = [
+ "cc",
+ "cty",
+]
+
+[[package]]
 name = "libredox"
 version = "0.1.25"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4064,6 +4113,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "mimalloc"
+version = "0.1.52"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2d4139bb28d14ad1facf21d5eb8825051b326e172d216b39f6d31df53cc97862"
+dependencies = [
+ "libmimalloc-sys",
+]
+
+[[package]]
 name = "mime"
 version = "0.3.18"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4248,14 +4306,20 @@ dependencies = [
  "dirs 6.0.0",
  "gpui-kit",
  "jiff",
+ "libmimalloc-sys",
+ "mimalloc",
  "np-bigfile",
  "np-core",
  "np-diff",
  "np-formats",
+ "np-grep",
  "np-history",
  "np-iis",
+ "np-iis-manager",
  "np-search",
  "np-track",
+ "objc2 0.6.5",
+ "raw-window-handle",
  "regex",
  "serde",
  "serde_json",
@@ -4309,6 +4373,7 @@ version = "0.1.0"
 dependencies = [
  "encoding_rs",
  "memchr",
+ "np-core",
  "regex",
  "tempfile",
 ]
@@ -4317,9 +4382,11 @@ dependencies = [
 name = "np-core"
 version = "0.1.0"
 dependencies = [
+ "dirs 6.0.0",
  "encoding_rs",
  "tempfile",
  "thiserror 2.0.21",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -4335,14 +4402,28 @@ name = "np-formats"
 version = "0.1.0"
 dependencies = [
  "quick-xml 0.38.4",
+ "serde_json",
  "yaml-rust2",
+]
+
+[[package]]
+name = "np-grep"
+version = "0.1.0"
+dependencies = [
+ "grep-matcher",
+ "grep-regex",
+ "grep-searcher",
+ "ignore",
+ "np-core",
+ "np-search",
+ "tempfile",
 ]
 
 [[package]]
 name = "np-history"
 version = "0.1.0"
 dependencies = [
- "dirs 6.0.0",
+ "np-core",
  "serde",
  "serde_json",
  "sha2 0.10.9",
@@ -4358,6 +4439,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "np-iis-manager"
+version = "0.1.0"
+dependencies = [
+ "quick-xml 0.38.4",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
 name = "np-search"
 version = "0.1.0"
 dependencies = [
@@ -4368,7 +4457,7 @@ dependencies = [
 name = "np-track"
 version = "0.1.0"
 dependencies = [
- "dirs 6.0.0",
+ "np-core",
  "serde",
  "serde_json",
  "sha2 0.10.9",

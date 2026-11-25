@@ -122,13 +122,13 @@ fn kind_icon(kind: FileKind) -> IconName {
 }
 
 impl Workspace {
-    fn doc_paths(&self) -> Vec<Option<&Path>> {
+    pub(crate) fn doc_paths(&self) -> Vec<Option<&Path>> {
         self.tabs
             .iter()
             .map(|t| match t {
                 TabItem::Doc(d) => d.path.as_deref(),
                 TabItem::Log(l) => Some(l.path.as_path()),
-                TabItem::Compare(_) => None,
+                TabItem::Compare(_) | TabItem::Iis(_) | TabItem::Search(_) => None,
             })
             .collect()
     }
@@ -172,6 +172,8 @@ impl Workspace {
                     IconName::PanelRight,
                     None,
                 ),
+                TabItem::Iis(_) => ("IIS".to_string(), String::new(), false, IconName::Network, None),
+                TabItem::Search(_) => ("Find in Folder".to_string(), String::new(), false, IconName::Search, None),
             };
             let ws_entity = ws_entity.clone();
             Tab::new()
@@ -233,7 +235,21 @@ impl Workspace {
                             .on_click(
                                 cx.listener(|this, _, window, cx| this.prompt_open(window, cx)),
                             ),
-                    ),
+                    )
+                    // Only where there is an IIS (or the demo).
+                    .when(self.iis_available, |el| {
+                        el.child(
+                            Button::new("open-iis")
+                                .icon(IconName::Network)
+                                .ghost()
+                                .small()
+                                .selected(matches!(self.tabs.get(self.active), Some(TabItem::Iis(_))))
+                                .tooltip("IIS pools and sites")
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.open_iis_manager(window, cx)
+                                })),
+                        )
+                    }),
             )
     }
 
@@ -244,6 +260,7 @@ impl Workspace {
         let mut groups: BTreeMap<String, (Option<PathBuf>, Vec<usize>)> = BTreeMap::new();
         let mut unsaved = Vec::new();
         let mut compares = Vec::new();
+        let mut tools = Vec::new();
         for (ix, t) in self.tabs.iter().enumerate() {
             match t {
                 TabItem::Log(l) => {
@@ -267,6 +284,7 @@ impl Workspace {
                     None => unsaved.push(ix),
                 },
                 TabItem::Compare(_) => compares.push(ix),
+                TabItem::Iis(_) | TabItem::Search(_) => tools.push(ix),
             }
         }
         let item = |ix: usize, cx: &mut Context<Self>| -> AnyElement {
@@ -287,6 +305,8 @@ impl Workspace {
                     kind_icon(d.kind),
                 ),
                 TabItem::Compare(c) => (format!("⇄ {}", c.file_name), false, IconName::PanelRight),
+                TabItem::Iis(_) => ("IIS".to_string(), false, IconName::Network),
+                TabItem::Search(_) => ("Find in Folder".to_string(), false, IconName::Search),
             };
             let id = t.id();
             h_flex()
@@ -407,6 +427,12 @@ impl Workspace {
                 list = list.child(item(ix, cx));
             }
         }
+        if !tools.is_empty() {
+            list = list.child(header("Tools".into(), None, None, 10_002));
+            for ix in tools {
+                list = list.child(item(ix, cx));
+            }
+        }
 
         let folders = crate::extras::render_folders(self, cx);
         let scroll = v_flex()
@@ -483,7 +509,7 @@ impl Workspace {
                     .map(|n| n.to_string_lossy().into_owned())
                     .unwrap_or_default(),
             ),
-            TabItem::Compare(_) => return None,
+            TabItem::Compare(_) | TabItem::Iis(_) | TabItem::Search(_) => return None,
         };
         let Some(path) = path else {
             return Some(bar().child("Untitled — not saved yet").into_any_element());
@@ -916,6 +942,8 @@ impl Workspace {
             Some(TabItem::Compare(c)) => {
                 crate::panels::render_compare(self, c, cx).into_any_element()
             }
+            Some(TabItem::Iis(v)) => crate::iis_ui::render_iis(self, v, cx),
+            Some(TabItem::Search(v)) => crate::folder_search::render_folder_search(v, cx),
             None => div().into_any_element(),
         }
     }
@@ -984,7 +1012,9 @@ impl Workspace {
             );
         }
         if doc.kind != FileKind::Other {
-            let keys = if self.layers.is_some() {
+            let keys = if doc.keys != crate::document::Keys::Built {
+                "Keys".to_string()
+            } else if self.layers.is_some() {
                 format!("Keys {} · layered", doc.entries.len())
             } else {
                 format!("Keys {}", doc.entries.len())
@@ -1022,6 +1052,21 @@ impl Workspace {
                 div().child("IIS").into_any_element(),
                 "Log folders and permissions (⌘⇧I)",
             ));
+        }
+        if doc.lossy {
+            bar = bar.left(
+                div()
+                    .id("sb-lossy")
+                    .text_xs()
+                    .text_color(theme.warning)
+                    .child("Invalid bytes")
+                    .tooltip(|window, cx| {
+                        Tooltip::new(
+                            "Some bytes are not valid in this encoding and show as \u{FFFD}. Reopen with another encoding to keep them.",
+                        )
+                        .build(window, cx)
+                    }),
+            );
         }
         if doc.mixed_line_endings {
             bar = bar.left(
@@ -1084,15 +1129,44 @@ impl Workspace {
                         ))
                 })
         };
+        let highlight_off = doc.highlight_off;
         let language_menu = {
             let ws = ws.clone();
-            let current = lang.clone();
+            // A large file's language is still known (checks run); only the
+            // colouring is off.
+            let shown = if highlight_off {
+                np_core::highlight_language(doc.path.as_deref(), doc.kind).to_string()
+            } else {
+                lang.clone()
+            };
+            let current = shown.clone();
             Button::new("language")
                 .ghost()
                 .xsmall()
-                .label(language_label(&lang))
-                .tooltip("Language: highlighting and checks")
+                .label(if highlight_off {
+                    format!("{} · no colours", language_label(&shown))
+                } else {
+                    language_label(&shown)
+                })
+                .tooltip(if highlight_off {
+                    "Large file: syntax colouring is off to save memory"
+                } else {
+                    "Language: highlighting and checks"
+                })
                 .dropdown_menu_with_anchor(Anchor::BottomRight, move |mut menu, _, _| {
+                    if highlight_off {
+                        let ws = ws.clone();
+                        menu = menu
+                            .item(
+                                PopupMenuItem::new(
+                                    "Turn on colouring (uses ~20× the file size in memory)",
+                                )
+                                .on_click(move |_, _, cx| {
+                                    let _ = ws.update(cx, |this, cx| this.enable_highlighting(cx));
+                                }),
+                            )
+                            .separator();
+                    }
                     menu = menu.label("Language");
                     for (label, syntax, kind) in LANGUAGES {
                         let ws = ws.clone();

@@ -1,6 +1,7 @@
-# IIS Manager add-on — plan
+# IIS Manager add-on
 
-Status: proposal, not built yet.
+Status (2026-11-25): **milestones 1 and 2 built**, tested on macOS against
+sample appcmd output; **not yet run against a real IIS**. See *Built* at the end.
 
 ## Goal
 
@@ -112,3 +113,44 @@ IIS — 4 pools · 6 sites                     [Refresh]  auto-refresh 5 s
   ```
 - Decide: local server only for v1 (recommended), or remote servers too (needs
   WinRM / remote PowerShell and credentials — a bigger, separate piece)?
+
+## Built
+
+- `crates/np-iis-manager`: model, `appcmd /xml` parsing, joining
+  (pool → sites and applications → folders, bindings, URLs), actions, Windows
+  runner (`appcmd` without a console window, elevation check, *Restart as
+  administrator* through the UAC prompt). Nine tests run on any OS, against
+  `tests/fixtures/demo`.
+- **IIS tab** (`app/src/iis_ui.rs`). Open it from the network button in the tab
+  bar, which only appears where IIS is installed or the demo is on, or from
+  *View ▸ IIS Pools and Sites*.
+  - Pools on the left, with state dots and app counts, and a filter that also
+    matches site names and folders.
+  - The selected pool on the right: runtime, pipeline, identity, start mode and
+    worker process, with Start / Stop / Recycle.
+  - One card per site or application: production label, folder, bindings,
+    site state with Start / Stop site, and buttons for *Open folder*,
+    *web.config*, *appsettings*, *Check log folders* (the existing check) and
+    *Browse*.
+  - Stop and Recycle ask first and name every application affected.
+  - Without administrator rights the tab is read-only and offers a restart as
+    administrator.
+- **Cost:** nothing until opened, and about 0–1 MB with it open (113 MB with
+  and without, demo data). States refresh every 5 s, and only while the tab is
+  in front. Closing the tab drops everything.
+- **Demo on any OS:**
+
+  ```
+  NOTEPADPRO_IIS_DEMO=crates/np-iis-manager/tests/fixtures/demo
+  ```
+
+  The fixtures are written in appcmd's format, not captured from a real
+  server. Actions in the demo change only what is on screen.
+
+**Still to do:**
+- Run on a real server.
+- Replace the fixtures with real appcmd output (the commands are listed above).
+- Milestones 3 and 4: jump from an open `web.config` to its pool; per-app log
+  status inside the pool view; worker-process memory; event-log errors.
+- Track a site folder in one click (today: *Open folder*, then *Track Folder*).
+

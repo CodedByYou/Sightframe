@@ -9,7 +9,10 @@
 //!   (duplicate `appSettings` keys and connection-string names), and a
 //!   flattener keyed by `key`/`name` attributes.
 
+pub mod connstr;
+pub mod explain;
 pub mod json;
+pub mod json_stream;
 pub mod layers;
 pub mod xml;
 pub mod yaml;
@@ -18,8 +21,9 @@ mod lines;
 
 pub use lines::LineIndex;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Severity {
+    #[default]
     Info,
     Warning,
     Error,
@@ -27,13 +31,30 @@ pub enum Severity {
 
 /// A problem found in a document. `line` and `column` are zero-based; the UI
 /// shows them one-based.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Issue {
     pub severity: Severity,
     pub line: usize,
     pub column: usize,
-    /// Byte range in the source, for highlighting.
+    /// Byte range in the source, for highlighting: the whole token, key or
+    /// tag at fault.
     pub range: std::ops::Range<usize>,
+    pub message: String,
+    /// Where in the document: `Logging:LogLevel:Default` (JSON, YAML, as .NET
+    /// names configuration keys) or `configuration › appSettings` (XML).
+    pub path: Option<String>,
+    /// A second place that explains the problem, e.g. where an unclosed
+    /// `{` or `<handlers>` was opened.
+    pub related: Option<Box<Related>>,
+}
+
+/// A second location for an [`Issue`].
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Related {
+    pub line: usize,
+    pub column: usize,
+    pub range: std::ops::Range<usize>,
+    /// Short label: "opened here", "file ends here".
     pub message: String,
 }
 

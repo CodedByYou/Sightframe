@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<appcmd>
+    <SITE SITE.NAME="Default Web Site" SITE.ID="1" bindings="http/*:80:,net.tcp/808:*" state="Started" />
+    <SITE SITE.NAME="Api" SITE.ID="2" bindings="https/*:443:api.contoso.com,http/*:80:api.contoso.com" state="Started" />
+    <SITE SITE.NAME="Admin" SITE.ID="3" bindings="https/*:8443:" state="Stopped" />
+    <SITE SITE.NAME="Reports" SITE.ID="4" bindings="http/10.0.0.12:8080:" state="Started" />
+    <SITE SITE.NAME="Api-Staging" SITE.ID="5" bindings="http/*:80:staging-api.contoso.com" state="Started" />
+</appcmd>

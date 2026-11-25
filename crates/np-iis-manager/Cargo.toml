@@ -1,0 +1,13 @@
+[package]
+name = "np-iis-manager"
+description = "IIS application pools, sites and applications from appcmd: model, parsing, actions. UI-free."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+quick-xml = { workspace = true }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_UI_Shell", "Win32_Foundation"] }

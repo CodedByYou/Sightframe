@@ -1,0 +1,29 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<appcmd>
+    <APPPOOL APPPOOL.NAME="AdminPool" PipelineMode="Integrated" RuntimeVersion="" state="Stopped">
+        <add name="AdminPool" autoStart="false" managedRuntimeVersion="" managedPipelineMode="Integrated" startMode="OnDemand">
+            <processModel identityType="SpecificUser" userName="CORP\svc-admin" password="[enc:AesProvider:57686f6120656e63727970746564:enc]" />
+            <recycling><periodicRestart time="1.05:00:00" /></recycling>
+        </add>
+    </APPPOOL>
+    <APPPOOL APPPOOL.NAME="ApiPool" PipelineMode="Integrated" RuntimeVersion="" state="Started">
+        <add name="ApiPool" autoStart="true" managedRuntimeVersion="" managedPipelineMode="Integrated" startMode="AlwaysRunning">
+            <processModel identityType="ApplicationPoolIdentity" idleTimeout="00:00:00" />
+        </add>
+    </APPPOOL>
+    <APPPOOL APPPOOL.NAME="DefaultAppPool" PipelineMode="Integrated" RuntimeVersion="v4.0" state="Started">
+        <add name="DefaultAppPool">
+            <processModel identityType="ApplicationPoolIdentity" />
+        </add>
+    </APPPOOL>
+    <APPPOOL APPPOOL.NAME="ReportsPool" PipelineMode="Classic" RuntimeVersion="v4.0" state="Started">
+        <add name="ReportsPool" managedRuntimeVersion="v4.0" managedPipelineMode="Classic">
+            <processModel identityType="NetworkService" />
+        </add>
+    </APPPOOL>
+    <APPPOOL APPPOOL.NAME="StagingApiPool" PipelineMode="Integrated" RuntimeVersion="" state="Started">
+        <add name="StagingApiPool" managedRuntimeVersion="">
+            <processModel identityType="ApplicationPoolIdentity" />
+        </add>
+    </APPPOOL>
+</appcmd>

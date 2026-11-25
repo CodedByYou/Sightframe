@@ -78,7 +78,17 @@ fn lex(src: &str) -> Result<Vec<Token>, SyntaxError> {
                                 message: "Unterminated string".into(),
                             });
                         }
-                        Some(b'\\') => i += 2,
+                        Some(b'\\') => {
+                            if let Some(&e) = b.get(i + 1)
+                                && !valid_escape(e)
+                            {
+                                return Err(SyntaxError {
+                                    offset: i,
+                                    message: bad_escape_message(e),
+                                });
+                            }
+                            i += 2
+                        }
                         Some(b'"') => {
                             i += 1;
                             break;
@@ -157,7 +167,7 @@ fn lex(src: &str) -> Result<Vec<Token>, SyntaxError> {
     Ok(out)
 }
 
-fn is_json_number(s: &str) -> bool {
+pub(crate) fn is_json_number(s: &str) -> bool {
     let s = s.strip_prefix('-').unwrap_or(s);
     let (int, rest) = s.split_at(s.find(|c: char| !c.is_ascii_digit()).unwrap_or(s.len()));
     if int.is_empty() || (int.len() > 1 && int.starts_with('0')) {
@@ -371,7 +381,19 @@ impl<'a> Parser<'a> {
     }
 }
 
-fn unquote(raw: &str) -> String {
+/// The byte after a `\\` in a JSON string that .NET's reader accepts.
+pub(crate) fn valid_escape(b: u8) -> bool {
+    matches!(b, b'"' | b'\\' | b'/' | b'b' | b'f' | b'n' | b'r' | b't' | b'u')
+}
+
+pub(crate) fn bad_escape_message(b: u8) -> String {
+    let c = if b.is_ascii_graphic() { (b as char).to_string() } else { format!("\\x{b:02x}") };
+    format!(
+        "`\\{c}` is not a JSON escape, so .NET cannot load this file. For a backslash (as in .\\SQLEXPRESS or a folder path) write two: `\\\\{c}`"
+    )
+}
+
+pub(crate) fn unquote(raw: &str) -> String {
     let inner = &raw[1..raw.len().saturating_sub(1).max(1)];
     if !inner.contains('\\') {
         return inner.to_string();
@@ -413,6 +435,7 @@ pub fn parse(src: &str) -> Result<(Node, Vec<Issue>), Issue> {
             column,
             range: e.offset..(e.offset + 1).min(src.len()),
             message: e.message,
+            ..Default::default()
         }
     };
     let toks: Vec<Token> = lex(src)
@@ -450,6 +473,7 @@ pub fn parse(src: &str) -> Result<(Node, Vec<Issue>), Issue> {
                 column,
                 range,
                 message,
+                ..Default::default()
             }
         })
         .collect();

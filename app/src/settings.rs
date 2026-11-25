@@ -59,7 +59,7 @@ impl Default for Settings {
 }
 
 fn file() -> Option<PathBuf> {
-    Some(dirs::config_dir()?.join("NotePadPro").join("settings.json"))
+    Some(np_core::app_dir(np_core::AppDir::Config)?.join("settings.json"))
 }
 
 impl Settings {
@@ -71,6 +71,11 @@ impl Settings {
     }
 
     pub fn save(&self) {
+        // Benchmark runs (NOTEPADPRO_STARTUP_PROBE) leave the user's settings
+        // alone, whatever is clicked during them.
+        if crate::workspace::probe_mode() {
+            return;
+        }
         let Some(f) = file() else { return };
         if let Some(dir) = f.parent() {
             let _ = std::fs::create_dir_all(dir);

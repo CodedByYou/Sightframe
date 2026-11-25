@@ -1,14 +1,26 @@
 //! NotePad Pro: a small, fast, fully offline editor for the files you touch
 //! during deployments (appsettings.json, web.config and friends).
 
+// A windowed app on Windows: no console window next to it (release builds;
+// debug builds keep the console for logs). Probe output still reaches a
+// redirected stdout (`notepadpro.exe file > out.txt`, or a script's pipe).
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
+
 mod actions;
 mod chrome;
 mod compare;
+mod connstr_ui;
 mod document;
 mod extras;
 mod find;
+mod folder_search;
+mod iis_ui;
+mod json_highlight;
 mod logview;
+mod opts;
+mod platform_memory;
 mod panels;
+mod probe_bidi;
 mod settings;
 mod theme;
 mod track_ui;
@@ -21,6 +33,9 @@ use gpui_kit::component::{Theme, ThemeMode};
 use gpui_kit::*;
 
 use crate::workspace::Workspace;
+
+#[global_allocator]
+static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
 /// The one main window and its workspace, for app-level actions.
 struct MainWindow {
@@ -39,8 +54,47 @@ pub type OpenRequests = Arc<Mutex<Vec<PathBuf>>>;
 /// `scripts/bench.sh` / `scripts/bench-windows.ps1`.
 pub static STARTED: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
 
+/// Keep the reason for a crash. A panic inside a macOS event callback ends
+/// in an abort whose system crash report has no Rust message, and on
+/// Windows (no console) the message would go nowhere; so it is also
+/// appended to `crash.log` in the app's data folder. Probe runs leave the
+/// user's folder alone.
+fn log_panics() {
+    let default = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        default(info);
+        if std::env::var_os("NOTEPADPRO_STARTUP_PROBE").is_some() {
+            return;
+        }
+        let Some(dir) = np_core::app_dir(np_core::AppDir::Data) else {
+            return;
+        };
+        let path = dir.join("crash.log");
+        // Keep the file small: start over past 256 KB.
+        if std::fs::metadata(&path).is_ok_and(|m| m.len() > 256 * 1024) {
+            let _ = std::fs::remove_file(&path);
+        }
+        let _ = std::fs::create_dir_all(&dir);
+        let when = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let thread = std::thread::current().name().unwrap_or("?").to_string();
+        let trace = std::backtrace::Backtrace::force_capture();
+        let entry = format!(
+            "--- NotePad Pro {} crashed (unix time {when}, thread {thread})\n{info}\n{trace}\n",
+            env!("CARGO_PKG_VERSION")
+        );
+        use std::io::Write;
+        if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&path) {
+            let _ = f.write_all(entry.as_bytes());
+        }
+    }));
+}
+
 fn main() {
     STARTED.get_or_init(std::time::Instant::now);
+    log_panics();
     let files: Vec<PathBuf> = std::env::args_os().skip(1).map(PathBuf::from).collect();
     let requests: OpenRequests = Arc::default();
 
@@ -94,10 +148,39 @@ fn main() {
             _ => ThemeMode::Light,
         };
         Theme::change(mode, None, cx);
-        cx.activate(true);
+        // Benchmark runs (NOTEPADPRO_STARTUP_PROBE) never take focus, so the
+        // person at the computer can keep typing elsewhere while they run.
+        // The window floats as a non-activating panel: a window behind
+        // another is not drawn by macOS, and the probe needs frames.
+        let probe = std::env::var_os("NOTEPADPRO_STARTUP_PROBE").is_some();
+        if !probe {
+            cx.activate(true);
+        }
 
-        let bounds = Bounds::centered(None, size(px(1280.), px(820.)), cx);
+        let window_size = size(px(1280.), px(820.));
+        // Benchmark windows sit almost entirely off-screen at the bottom right (a small
+        // corner shows): still visible to macOS, so they draw as usual at full size, but
+        // nothing covers the person's own windows.
+        let bounds = match cx.primary_display().filter(|_| probe) {
+            Some(display) => {
+                let screen = display.bounds();
+                Bounds::new(
+                    point(
+                        screen.origin.x + screen.size.width - px(240.),
+                        screen.origin.y + screen.size.height - px(160.),
+                    ),
+                    window_size,
+                )
+            }
+            None => Bounds::centered(None, window_size, cx),
+        };
         let options = WindowOptions {
+            focus: !probe,
+            kind: if probe {
+                gpui_kit::WindowKind::PopUp
+            } else {
+                gpui_kit::WindowKind::Normal
+            },
             window_bounds: Some(WindowBounds::Windowed(bounds)),
             window_min_size: Some(size(px(640.), px(400.))),
             titlebar: Some(TitlebarOptions {
@@ -109,6 +192,9 @@ fn main() {
         let files = files.clone();
         let requests = requests.clone();
         let (handle, workspace) = gpui_kit::open_window(options, cx, move |window, cx| {
+            if probe {
+                click_through(window);
+            }
             let view = cx.new(|cx| Workspace::new(window, requests, cx));
             view.update(cx, |ws, cx| {
                 // Folders go to the sidebar; with no file to show, start on
@@ -150,3 +236,31 @@ fn percent_decode(s: &str) -> String {
     }
     String::from_utf8_lossy(&out).into_owned()
 }
+
+/// Benchmark windows let every click and drag through to whatever is underneath, so they
+/// can never become the key window and catch the person's typing (a floating panel
+/// otherwise becomes key when clicked).
+#[cfg(target_os = "macos")]
+fn click_through(window: &Window) {
+    use objc2::runtime::{AnyObject, Bool};
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    let Ok(handle) = HasWindowHandle::window_handle(window) else {
+        return;
+    };
+    let RawWindowHandle::AppKit(appkit) = handle.as_raw() else {
+        return;
+    };
+    let view = appkit.ns_view.as_ptr().cast::<AnyObject>();
+    // SAFETY: `view` is the live NSView of this window; `window` and
+    // `setIgnoresMouseEvents:` are plain AppKit messages on the main thread.
+    unsafe {
+        let native: *mut AnyObject = objc2::msg_send![view, window];
+        if !native.is_null() {
+            let _: () = objc2::msg_send![native, setIgnoresMouseEvents: Bool::YES];
+        }
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+fn click_through(_window: &Window) {}
+

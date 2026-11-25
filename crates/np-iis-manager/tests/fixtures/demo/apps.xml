@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<appcmd>
+    <APP APP.NAME="Default Web Site/" APPPOOL.NAME="DefaultAppPool" SITE.NAME="Default Web Site" path="/" />
+    <APP APP.NAME="Default Web Site/reports-legacy" APPPOOL.NAME="ReportsPool" SITE.NAME="Default Web Site" path="/reports-legacy" />
+    <APP APP.NAME="Api/" APPPOOL.NAME="ApiPool" SITE.NAME="Api" path="/" />
+    <APP APP.NAME="Api/v1" APPPOOL.NAME="ApiPool" SITE.NAME="Api" path="/v1" />
+    <APP APP.NAME="Admin/" APPPOOL.NAME="AdminPool" SITE.NAME="Admin" path="/" />
+    <APP APP.NAME="Reports/" APPPOOL.NAME="ReportsPool" SITE.NAME="Reports" path="/" />
+    <APP APP.NAME="Api-Staging/" APPPOOL.NAME="StagingApiPool" SITE.NAME="Api-Staging" path="/" />
+</appcmd>

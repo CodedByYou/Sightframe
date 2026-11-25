@@ -344,11 +344,7 @@ pub fn count(root: &Path, rules: &Rules, limit: usize) -> usize {
 impl Tracker {
     /// The per-user store, e.g. `~/Library/Application Support/NotePadPro/workspaces`.
     pub fn default_store() -> Option<PathBuf> {
-        Some(
-            dirs::data_local_dir()?
-                .join("NotePadPro")
-                .join("workspaces"),
-        )
+        Some(np_core::app_dir(np_core::AppDir::Data)?.join("workspaces"))
     }
 
     fn dir_for(store: &Path, root: &Path) -> PathBuf {

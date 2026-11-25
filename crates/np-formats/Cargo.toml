@@ -9,3 +9,6 @@ publish.workspace = true
 [dependencies]
 quick-xml = { workspace = true }
 yaml-rust2 = { workspace = true }
+
+[dev-dependencies]
+serde_json = { workspace = true }

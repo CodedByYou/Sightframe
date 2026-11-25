@@ -1,0 +1,18 @@
+[package]
+name = "np-grep"
+description = "Search a folder with ripgrep's libraries: capped threads, background priority, cancellable."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+np-core = { workspace = true }
+np-search = { workspace = true }
+grep-searcher = "0.1.18"
+grep-regex = "0.1.15"
+grep-matcher = "0.1.10"
+ignore = "0.4.35"
+
+[dev-dependencies]
+tempfile = { workspace = true }
