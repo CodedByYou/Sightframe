@@ -98,7 +98,12 @@ pub struct Workspace {
     /// Cached list of tracked folders (refreshed in the background).
     pub(crate) tracked_roots: Vec<PathBuf>,
     pub(crate) weak: WeakEntity<Workspace>,
-    window_title: String,
+    pub(crate) window_title: String,
+    /// The problem under the mouse in the editor (its message, severity,
+    /// and where the pointer is), shown as a card next to it.
+    pub(crate) hover_issue: Option<(SharedString, gpui_kit::component::highlighter::DiagnosticSeverity, Point<Pixels>)>,
+    /// The menus drawn in our own title bar (`crate::custom_titlebar`).
+    pub(crate) menu_bar: Option<Entity<gpui_kit::component::menu::AppMenuBar>>,
     issue_cursor: usize,
     pub(crate) settings_dirty: bool,
     _subscriptions: Vec<Subscription>,
@@ -289,6 +294,9 @@ impl Workspace {
             track_store: np_track::Tracker::default_store(),
             track_inputs,
             window_title: String::new(),
+            hover_issue: None,
+            menu_bar: crate::custom_titlebar()
+                .then(|| gpui_kit::component::menu::AppMenuBar::new(cx)),
             issue_cursor: 0,
             settings_dirty: false,
             _subscriptions: subs,
@@ -392,12 +400,16 @@ impl Workspace {
         window.refresh();
     }
 
-    fn snapshot(&self, path: &Path, bytes: &[u8], reason: Reason, label: Option<String>) {
+    /// Keep `bytes` as a version of `path` in History. `true` when History
+    /// has it (stored now, or the same as its latest); `false` when History
+    /// is off (probe runs) or could not store it.
+    pub(crate) fn snapshot(&self, path: &Path, bytes: &[u8], reason: Reason, label: Option<String>) -> bool {
         if probe_mode() {
-            return;
+            return false;
         }
-        if let Some(store) = &self.history {
-            let _ = store.snapshot(path, bytes, reason, label);
+        match &self.history {
+            Some(store) => store.snapshot(path, bytes, reason, label).is_ok(),
+            None => false,
         }
     }
 
@@ -520,6 +532,7 @@ impl Workspace {
     }
 
     pub(crate) fn activate(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
+        self.hover_issue = None;
         if ix >= self.tabs.len() {
             return;
         }
@@ -1918,7 +1931,7 @@ impl Workspace {
                 .and_then(|d| d.path.as_deref()?.parent().map(Path::to_path_buf))
         });
         let Some(folder) = folder else {
-            self.iis = None;
+            // No file tab (e.g. the IIS tab): keep the last result.
             return;
         };
         let typed = self.iis_account.read(cx).value().trim().to_string();
@@ -2328,6 +2341,96 @@ impl Workspace {
         }
     }
 
+    /// Apply a problem's quick fix in the active file: the one with this
+    /// message (Health panel), or the one at the cursor (Quick Fix). The file
+    /// is checked again first, so the fix fits the text as it is now; one
+    /// edit, undone with Undo.
+    pub(crate) fn apply_quick_fix(&mut self, message: Option<String>, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(doc) = self.active_doc() else { return };
+        let text = doc.text(cx);
+        let cursor = doc.editor.read(cx).cursor();
+        let (report, _) = crate::document::analyze(doc.kind, &text, doc.path.as_deref(), false);
+        let issue = report.and_then(|r| {
+            r.issues.into_iter().filter(|i| i.fix.is_some()).find(|i| match &message {
+                Some(m) => &i.message == m,
+                None => i.range.start <= cursor && cursor <= i.range.end,
+            })
+        });
+        let Some(fix) = issue.and_then(|i| i.fix) else {
+            self.notify_info("No quick fix here.", window, cx);
+            return;
+        };
+        let fixed = fix.apply(&text);
+        if let Some(doc) = self.active_doc() {
+            crate::find::replace_whole_text(doc, fixed, window, cx);
+        }
+        self.notify_info(format!("Fixed: {}. Undo with {}.", fix.label, crate::actions::keys("⌘Z")), window, cx);
+    }
+
+    /// Probe (`NOTEPADPRO_PROBE_UI=click:318,16|key:up|key:enter`): clicks
+    /// (window coordinates) and keys, 300 ms apart, for the title bar and its
+    /// menus; then print the theme mode (View ▸ Toggle Light / Dark checks
+    /// that a menu action arrives).
+    fn probe_ui(spec: String, window: &mut Window, cx: &mut Context<Self>) {
+        let handle = window.window_handle();
+        cx.spawn(async move |this, cx| {
+            for step in spec.split('|').map(|s| s.trim().to_string()) {
+                cx.background_executor().timer(Duration::from_millis(300)).await;
+                let _ = handle.update(cx, |_, window, cx| {
+                    if let Some((x, y)) = step.strip_prefix("click:").and_then(|xy| xy.split_once(',')) {
+                        let (Ok(x), Ok(y)) = (x.trim().parse::<f32>(), y.trim().parse::<f32>()) else {
+                            return;
+                        };
+                        let position = point(px(x), px(y));
+                        window.dispatch_event(
+                            PlatformInput::MouseDown(MouseDownEvent {
+                                button: MouseButton::Left,
+                                position,
+                                modifiers: Modifiers::default(),
+                                click_count: 1,
+                                first_mouse: false,
+                            }),
+                            cx,
+                        );
+                        window.dispatch_event(
+                            PlatformInput::MouseUp(MouseUpEvent {
+                                button: MouseButton::Left,
+                                position,
+                                modifiers: Modifiers::default(),
+                                click_count: 1,
+                            }),
+                            cx,
+                        );
+                    } else if let Some((x, y)) = step.strip_prefix("move:").and_then(|xy| xy.split_once(',')) {
+                        let (Ok(x), Ok(y)) = (x.trim().parse::<f32>(), y.trim().parse::<f32>()) else {
+                            return;
+                        };
+                        window.dispatch_event(
+                            PlatformInput::MouseMove(MouseMoveEvent {
+                                position: point(px(x), px(y)),
+                                pressed_button: None,
+                                modifiers: Modifiers::default(),
+                            }),
+                            cx,
+                        );
+                    } else if let Some(key) = step.strip_prefix("key:") {
+                        let key: &'static str = Box::leak(key.to_string().into_boxed_str());
+                        if let Ok(k) = Keystroke::parse(key) {
+                            window.dispatch_keystroke(k, cx);
+                        }
+                    }
+                    println!("ui {step}");
+                });
+            }
+            cx.background_executor().timer(Duration::from_millis(300)).await;
+            let _ = this.update(cx, |_, cx| {
+                println!("theme={}", if cx.theme().mode.is_dark() { "dark" } else { "light" });
+                Self::probe_finish(cx);
+            });
+        })
+        .detach();
+    }
+
     /// End of a probe run: quit, or with `NOTEPADPRO_PROBE_HOLD_MS` print
     /// `holding` and stay open that long so retained memory can be read.
     pub(crate) fn probe_finish(cx: &mut Context<Self>) {
@@ -2347,7 +2450,18 @@ impl Workspace {
                     cx.background_executor()
                         .timer(Duration::from_millis(ms))
                         .await;
-                    cx.update(|cx| cx.quit());
+                    cx.update(|cx| {
+                        // Was the keyboard ever ours? (macOS; see `keyboard_state`.)
+                        if let Some(main) = cx.try_global::<crate::MainWindow>() {
+                            let _ = main.handle.update(cx, |_, window, _| {
+                                let k = crate::keyboard_state(window);
+                                if !k.is_empty() {
+                                    println!("at_exit {k}");
+                                }
+                            });
+                        }
+                        cx.quit()
+                    });
                 })
                 .detach();
             }
@@ -2424,6 +2538,10 @@ impl Render for Workspace {
                     };
                     self.set_panel(Some(panel), cx);
                 }
+                let keyboard = crate::keyboard_state(window);
+                if !keyboard.is_empty() {
+                    println!("{keyboard}");
+                }
                 println!("startup_ms={:.0}", FIRST.get().copied().unwrap_or(0.));
                 println!("ready_ms={:.0}", ms());
                 println!(
@@ -2490,9 +2608,22 @@ impl Render for Workspace {
                         let _ = this.update_in(cx, |this, window, cx| this.probe_edit(window, cx));
                     })
                     .detach();
+                } else if let (true, Some(id)) = (crate::logview::probe_follow(), log_id) {
+                    // NOTEPADPRO_PROBE_FOLLOW=1 (with HOLD_MS): turn Follow on in
+                    // the large-file viewer; `log_tick` then prints what it sees
+                    // while another program appends to or rotates the log.
+                    if let Some(v) = self.log_mut(id) {
+                        v.follow = true;
+                        println!("follow=on lines={}", v.rows());
+                    }
+                    Self::probe_finish(cx);
                 } else if let (Some(p), Some(id)) = (&search, log_id) {
                     PROBE_SEARCH_AT.get_or_init(ms);
                     self.probe_log_search(id, p, window, cx);
+                } else if let (Ok(spec), None) =
+                    (std::env::var("NOTEPADPRO_PROBE_UI"), std::env::var_os("NOTEPADPRO_PROBE_IIS"))
+                {
+                    Self::probe_ui(spec, window, cx);
                 } else if let Ok(spec) = std::env::var("NOTEPADPRO_PROBE_FIND_FOLDER") {
                     // "folder|query": run Find in Folder, print the summary when done.
                     let (folder, query) = spec.split_once('|').unwrap_or((spec.as_str(), ""));
@@ -2505,19 +2636,51 @@ impl Render for Workspace {
                         cx.spawn_in(window, async move |this, cx| {
                             cx.background_executor().timer(Duration::from_millis(300)).await;
                             let _ = this.update_in(cx, |this, window, cx| {
+                                let demo = this.iis_view_mut().is_some_and(|v| v.source.is_demo());
+                                // Pools view unless NOTEPADPRO_PROBE_IIS_VIEW=sites (with
+                                // _SITE=<name>, _FOLDERS=1). Probe runs never save settings.
+                                let sites = std::env::var("NOTEPADPRO_PROBE_IIS_VIEW").is_ok_and(|v| v == "sites");
+                                this.settings.iis_by_pool = !sites;
+                                this.settings.iis_show_folders = std::env::var_os("NOTEPADPRO_PROBE_IIS_FOLDERS").is_some();
                                 if let Some(v) = this.iis_view_mut() {
                                     v.selected = Some(pool.clone());
+                                    if let Ok(site) = std::env::var("NOTEPADPRO_PROBE_IIS_SITE") {
+                                        v.selected_site = Some(site);
+                                    }
                                 }
-                                // NOTEPADPRO_PROBE_IIS_STOP=1: stop it (no prompt; demo data only).
+                                // NOTEPADPRO_PROBE_IIS_STOP=1: stop it, without asking, so
+                                // only on demo data (never a real server's pool).
                                 if std::env::var_os("NOTEPADPRO_PROBE_IIS_STOP").is_some() {
-                                    this.iis_run(np_iis_manager::Action::StopPool, pool, window, cx);
+                                    if demo {
+                                        this.iis_run(np_iis_manager::Action::StopPool, pool.clone(), window, cx);
+                                    } else {
+                                        println!("iis_stop=refused (not demo data)");
+                                    }
+                                }
+                                // NOTEPADPRO_PROBE_IIS_EDIT=settings|neversleep|newpool|newsite|
+                                // move:<pool>|folder|preload: open that dialog (nothing is
+                                // applied without its Apply button);
+                                // NOTEPADPRO_PROBE_IIS_REVIEW=1 goes on to the review.
+                                if let Ok(what) = std::env::var("NOTEPADPRO_PROBE_IIS_EDIT") {
+                                    this.probe_iis_edit(&what, &pool, window, cx);
                                 }
                                 cx.notify();
                             });
+                            if std::env::var_os("NOTEPADPRO_PROBE_IIS_REVIEW").is_some() {
+                                cx.background_executor().timer(Duration::from_millis(200)).await;
+                                let _ = cx.update(|_, cx| crate::iis_edit::probe_review(cx));
+                            }
+                            // NOTEPADPRO_PROBE_UI: clicks and keys once the tab is up.
+                            let ui = std::env::var("NOTEPADPRO_PROBE_UI").ok();
+                            let _ = this.update_in(cx, |_, window, cx| match ui {
+                                Some(spec) => Self::probe_ui(spec, window, cx),
+                                None => Self::probe_finish(cx),
+                            });
                         })
                         .detach();
+                    } else {
+                        Self::probe_finish(cx);
                     }
-                    Self::probe_finish(cx);
                 } else if let Ok(path) = std::env::var("NOTEPADPRO_PROBE_CONNSTR") {
                     // Open the connection-string editor (see connstr_ui::probe_drive).
                     // `add:<saved name>`: add one from the library instead.
@@ -2590,8 +2753,19 @@ impl Render for Workspace {
         if self.goto.visible && !self.goto.input.focus_handle(cx).is_focused(window) {
             self.goto.visible = false;
         }
+        // The title bar's menus send their action to whatever had focus when
+        // they opened; with nothing focused (an IIS or search tab after a
+        // click on plain text) it would reach no handler, so keep focus here.
+        if self.menu_bar.is_some() && window.focused(cx).is_none() {
+            self.focus_handle.focus(window, cx);
+        }
         let theme = cx.theme().clone();
-        let show_panel = self.settings.panel.filter(|_| self.active_doc().is_some());
+        // File panels need a file tab; the IIS check and Changes stand on their
+        // own (the IIS tab's "Check log folders" opens the IIS check).
+        let show_panel = self
+            .settings
+            .panel
+            .filter(|p| self.active_doc().is_some() || matches!(p, Panel::Iis | Panel::Changes));
 
         v_flex()
             .id("workspace")
@@ -2685,6 +2859,7 @@ impl Render for Workspace {
             .on_action(cx.listener(|this, _: &AddConnectionString, window, cx| {
                 this.add_connection_string(None, window, cx)
             }))
+            .on_action(cx.listener(|this, _: &QuickFix, window, cx| this.apply_quick_fix(None, window, cx)))
             .on_action(cx.listener(|this, _: &SavedConnections, window, cx| {
                 this.saved_connections(window, cx)
             }))
@@ -2789,6 +2964,7 @@ impl Render for Workspace {
                     this.open_path(p.clone(), window, cx);
                 }
             }))
+            .children(self.render_title_bar(cx))
             .child(
                 // Sidebar takes the full left column; tabs, path bar and
                 // editor share the right one.

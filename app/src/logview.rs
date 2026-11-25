@@ -21,6 +21,16 @@ use crate::workspace::{TabItem, Workspace};
 
 /// Files bigger than this open in the large-file viewer instead of the
 /// editor (which keeps per-line layout for the whole file).
+/// Probe run with `NOTEPADPRO_PROBE_FOLLOW` set: print each change the log
+/// watcher sees, and the line count once the file is read again.
+pub(crate) fn probe_follow() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var_os("NOTEPADPRO_STARTUP_PROBE").is_some()
+            && std::env::var_os("NOTEPADPRO_PROBE_FOLLOW").is_some()
+    })
+}
+
 pub const LARGE_FILE_BYTES: u64 = 48 * 1024 * 1024;
 /// "Edit in editor" is offered up to this size (~1.3 GB of memory).
 pub const EDIT_LIMIT_BYTES: u64 = 64 * 1024 * 1024;
@@ -84,7 +94,7 @@ pub struct LogView {
 }
 
 impl LogView {
-    fn rows(&self) -> usize {
+    pub(crate) fn rows(&self) -> usize {
         if self.only_matching {
             self.hits.len()
         } else {
@@ -124,7 +134,7 @@ fn thousands(n: u64) -> String {
 }
 
 impl Workspace {
-    fn log_mut(&mut self, id: u64) -> Option<&mut LogView> {
+    pub(crate) fn log_mut(&mut self, id: u64) -> Option<&mut LogView> {
         self.tabs.iter_mut().find_map(|t| match t {
             TabItem::Log(l) if l.id == id => Some(l),
             _ => None,
@@ -240,6 +250,10 @@ impl Workspace {
                         && !more
                     {
                         v.indexing = false;
+                        if probe_follow() {
+                            let first = v.file.read_lines(0, 1).ok().and_then(|l| l.into_iter().next());
+                            println!("log_indexed lines={} first={:?}", v.rows(), first.unwrap_or_default());
+                        }
                         if v.follow {
                             let last = v.rows().saturating_sub(1);
                             v.scroll.scroll_to_item(last, ScrollStrategy::Bottom);
@@ -259,7 +273,7 @@ impl Workspace {
         });
     }
 
-    /// Watcher tick: notice growth (follow) or rotation of open logs.
+    /// Watcher tick (every 1.5 s): notice growth (follow) or rotation of open logs.
     pub(crate) fn log_tick(&mut self, cx: &mut Context<Self>) {
         let ids: Vec<u64> = self
             .tabs
@@ -273,7 +287,11 @@ impl Workspace {
             let Some(view) = self.log_mut(id) else {
                 continue;
             };
-            match view.file.refresh() {
+            let change = view.file.refresh();
+            if probe_follow() && !matches!(change, Ok(Change::Unchanged)) {
+                println!("log_change={change:?}");
+            }
+            match change {
                 Ok(Change::Grew) => self.start_indexing(id, cx),
                 Ok(Change::Reset) => {
                     if let Some(v) = self.log_mut(id) {

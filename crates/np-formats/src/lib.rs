@@ -10,6 +10,7 @@
 //!   flattener keyed by `key`/`name` attributes.
 
 pub mod connstr;
+pub mod webconfig;
 pub mod explain;
 pub mod json;
 pub mod json_stream;
@@ -46,6 +47,39 @@ pub struct Issue {
     /// A second place that explains the problem, e.g. where an unclosed
     /// `{` or `<handlers>` was opened.
     pub related: Option<Box<Related>>,
+    /// A change that fixes it, when there is a safe mechanical one.
+    pub fix: Option<Box<Fix>>,
+}
+
+/// A quick fix: what it does, and the edits (byte ranges of the analysed
+/// text, not overlapping) that do it.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Fix {
+    /// "Add <remove name=\"WebDAV\" /> to <handlers>".
+    pub label: String,
+    pub edits: Vec<Edit>,
+}
+
+/// Replace `range` with `text` (an insertion when the range is empty).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Edit {
+    pub range: std::ops::Range<usize>,
+    pub text: String,
+}
+
+impl Fix {
+    /// `text` with the edits applied.
+    pub fn apply(&self, text: &str) -> String {
+        let mut edits = self.edits.clone();
+        edits.sort_by_key(|e| std::cmp::Reverse(e.range.start));
+        let mut out = text.to_string();
+        for e in edits {
+            if e.range.end <= out.len() && out.is_char_boundary(e.range.start) && out.is_char_boundary(e.range.end) {
+                out.replace_range(e.range.clone(), &e.text);
+            }
+        }
+        out
+    }
 }
 
 /// A second location for an [`Issue`].

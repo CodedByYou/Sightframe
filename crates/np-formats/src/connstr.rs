@@ -1428,6 +1428,7 @@ pub fn lint_entries(container: Container, text: &str, entries: &[Entry]) -> Vec<
                 message,
                 path: Some(e.path.clone()),
                 related,
+                fix: None,
             }
         };
         // `\t`, `\n`… in a server or folder name: valid JSON, wrong text.

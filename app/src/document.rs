@@ -331,6 +331,8 @@ pub fn make_editor(
                 hard_tabs: false,
             })
             .soft_wrap(false)
+            // Problems under the pointer are shown by the workspace's own card.
+            .builtin_diagnostic_popover(false)
             .default_value(text)
     })
 }
@@ -454,6 +456,31 @@ pub fn analyze(
             let mut report = np_formats::xml::check(text);
             let entries = flat(np_formats::xml::flatten);
             connection_strings(&mut report, np_formats::connstr::Container::Xml, text, &entries);
+            // PUT/DELETE allowed while WebDAV would take them (web.config only).
+            let web_config = path
+                .and_then(|p| p.file_name())
+                .is_some_and(|n| n.to_string_lossy().eq_ignore_ascii_case("web.config"));
+            if web_config && report.is_healthy() {
+                report.issues.extend(np_formats::webconfig::webdav_issue(text, np_iis_manager::run::webdav_installed()));
+                // Other reasons PUT/DELETE fail (handler verbs, request filtering).
+                report.issues.extend(np_formats::webconfig::verb_issues(text));
+                // The program it starts must be in its folder (anywhere).
+                if let Some(dir) = path.and_then(Path::parent) {
+                    report.issues.extend(np_formats::webconfig::file_issues(text, |rel| dir.join(rel).is_file()));
+                }
+                // What it needs from this server (modules, runtimes), on an IIS server.
+                if let Some(facts) = np_iis_manager::run::server_facts() {
+                    let runtimeconfig = path.and_then(Path::parent).and_then(|dir| {
+                        std::fs::read_dir(dir)
+                            .ok()?
+                            .flatten()
+                            .find(|e| e.file_name().to_string_lossy().to_lowercase().ends_with(".runtimeconfig.json"))
+                            .and_then(|e| std::fs::read_to_string(e.path()).ok())
+                    });
+                    report.issues.extend(np_formats::webconfig::server_issues(text, facts, runtimeconfig.as_deref()));
+                }
+                report.issues.sort_by_key(|i| i.range.start);
+            }
             (Some(report), entries)
         }
         FileKind::Yaml => {

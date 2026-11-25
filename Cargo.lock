@@ -4376,6 +4376,7 @@ dependencies = [
  "np-core",
  "regex",
  "tempfile",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -4442,6 +4443,7 @@ dependencies = [
 name = "np-iis-manager"
 version = "0.1.0"
 dependencies = [
+ "np-formats",
  "quick-xml 0.38.4",
  "windows-sys 0.61.2",
 ]

@@ -36,6 +36,14 @@ changes. Search for "NotePad Pro patch" to find them.
    colours do: error to `destructive`, info to `primary`, hint to
    `muted_foreground`, warning to amber (there is no warning token).
 
+6. **Hovered diagnostics for the application** (`src/input/base/state.rs`).
+   The editor tracks the diagnostic under the pointer and offers it to a
+   built-in popover that renders the message as markdown (so `<modules>` in
+   a message disappears as an HTML tag) over the line. A builder switch
+   `builtin_diagnostic_popover(false)` keeps it from that popover, and
+   `hovered_diagnostic()` returns it regardless, so the application can show
+   it its own way. Default unchanged (on).
+
 To move to a newer gpui-base: re-apply these changes to the new version (or
 drop them if upstream fixed the problem) and update this file.
 

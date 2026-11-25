@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::menu::{PopupMenu, PopupMenuItem};
 use gpui_kit::component::{
-    ActiveTheme as _, Icon, IconName, Selectable as _, Sizable as _, WindowExt as _, h_flex, v_flex,
+    ActiveTheme as _, Icon, IconName, Sizable as _, WindowExt as _, h_flex, v_flex,
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -183,77 +183,12 @@ impl Workspace {
         cx.notify();
     }
 
+    /// The theme catalogue (`theme_catalog`): every theme previewed.
     pub(crate) fn theme_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let ws = cx.entity();
-        let themes = crate::theme::list(cx);
+        let ws = cx.entity().downgrade();
         let current = self.settings.theme.clone();
-        window.open_dialog(cx, move |dialog, _, cx| {
-            let theme = cx.theme().clone();
-            let row = |id: ElementId,
-                       label: String,
-                       selected: bool,
-                       choice: Option<String>,
-                       ws: Entity<Workspace>| {
-                Button::new(id)
-                    .ghost()
-                    .small()
-                    .w_full()
-                    .selected(selected)
-                    .label(label)
-                    .on_click(move |_, _, cx| {
-                        let choice = choice.clone();
-                        ws.update(cx, |this, cx| this.set_theme(choice, cx));
-                    })
-            };
-            let mut light = v_flex().gap_0p5().flex_1();
-            let mut dark = v_flex().gap_0p5().flex_1();
-            for (i, (name, is_dark)) in themes.iter().enumerate() {
-                let selected = current.as_deref() == Some(name.as_ref());
-                let b = row(
-                    ("theme", i).into(),
-                    name.to_string(),
-                    selected,
-                    Some(name.to_string()),
-                    ws.clone(),
-                );
-                if *is_dark {
-                    dark = dark.child(b);
-                } else {
-                    light = light.child(b);
-                }
-            }
-            let heading = |t: &str| {
-                div()
-                    .text_xs()
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(theme.muted_foreground)
-                    .child(t.to_string())
-            };
-            dialog.title("Theme").w(px(520.)).child(
-                v_flex()
-                    .gap_3()
-                    .child(row(
-                        "theme-system".into(),
-                        "NotePad Pro (follows system light/dark)".into(),
-                        current.is_none(),
-                        None,
-                        ws.clone(),
-                    ))
-                    .child(
-                        h_flex()
-                            .gap_4()
-                            .items_start()
-                            .child(
-                                v_flex()
-                                    .flex_1()
-                                    .gap_1()
-                                    .child(heading("LIGHT"))
-                                    .child(light),
-                            )
-                            .child(v_flex().flex_1().gap_1().child(heading("DARK")).child(dark)),
-                    ),
-            )
-        });
+        let catalog = cx.new(|cx| crate::theme_catalog::ThemeCatalog::new(ws, current, cx));
+        window.open_dialog(cx, move |dialog, _, _| dialog.title("Themes").w(px(830.)).child(catalog.clone()));
     }
 
     // ----- font size -------------------------------------------------------------------
@@ -380,7 +315,7 @@ impl Workspace {
                         .child(
                             v_flex()
                                 .gap_0p5()
-                                .child(action("w-open", IconName::FolderOpen, "Open file…", "⌘O").on_click(
+                                .child(action("w-open", IconName::FolderOpen, "Open file…", crate::actions::keys("⌘O")).on_click(
                                     cx.listener(|this, _, window, cx| this.prompt_open(window, cx)),
                                 ))
                                 .child(action("w-folder", IconName::Folder, "Open folder…", "").on_click(

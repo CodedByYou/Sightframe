@@ -14,6 +14,8 @@ mod document;
 mod extras;
 mod find;
 mod folder_search;
+mod iis_edit;
+mod iis_sites;
 mod iis_ui;
 mod json_highlight;
 mod logview;
@@ -23,6 +25,7 @@ mod panels;
 mod probe_bidi;
 mod settings;
 mod theme;
+mod theme_catalog;
 mod track_ui;
 mod workspace;
 
@@ -38,9 +41,9 @@ use crate::workspace::Workspace;
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
 /// The one main window and its workspace, for app-level actions.
-struct MainWindow {
-    handle: AnyWindowHandle,
-    workspace: WeakEntity<Workspace>,
+pub(crate) struct MainWindow {
+    pub(crate) handle: AnyWindowHandle,
+    pub(crate) workspace: WeakEntity<Workspace>,
 }
 
 impl Global for MainWindow {}
@@ -92,6 +95,15 @@ fn log_panics() {
     }));
 }
 
+/// Draw our own title bar (themed, with the menus in it) instead of the
+/// system one. On Windows always: the system caption ignores the theme and
+/// gpui shows no menu bar there. `NOTEPADPRO_CUSTOM_TITLEBAR=1` turns it on
+/// elsewhere, to check the Windows layout from a Mac.
+pub fn custom_titlebar() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| cfg!(windows) || std::env::var_os("NOTEPADPRO_CUSTOM_TITLEBAR").is_some())
+}
+
 fn main() {
     STARTED.get_or_init(std::time::Instant::now);
     log_panics();
@@ -116,7 +128,12 @@ fn main() {
         gpui_kit::init(cx);
         theme::load_bundled(cx);
         actions::bind_keys(cx);
-        cx.set_menus(actions::menus());
+        cx.set_menus(actions::menus(cfg!(not(target_os = "macos"))));
+        if custom_titlebar() {
+            // The in-window menu bar (gpui_kit's AppMenuBar) reads these.
+            gpui_kit::component::GlobalState::global_mut(cx)
+                .set_app_menus(actions::menus(true).into_iter().map(Menu::owned).collect());
+        }
 
         // Quit always goes through the unsaved-changes prompt, even when
         // focus is outside the workspace (a menu or dialog is open).
@@ -153,7 +170,24 @@ fn main() {
         // The window floats as a non-activating panel: a window behind
         // another is not drawn by macOS, and the probe needs frames.
         let probe = std::env::var_os("NOTEPADPRO_STARTUP_PROBE").is_some();
-        if !probe {
+        if probe {
+            // Never take the keyboard from the person at the computer: an
+            // accessory app (no Dock icon, no menu bar) that hands activation
+            // back at once. gpui makes the app a regular one when launching
+            // finishes, which macOS may activate, and a key window of an
+            // active app receives the typing.
+            cx.set_activation_policy(ActivationPolicy::Accessory);
+            deactivate_app();
+            // macOS may activate a newly launched app a moment later: hand it
+            // back again whenever that happens, for as long as the probe runs.
+            cx.spawn(async move |cx| {
+                loop {
+                    cx.background_executor().timer(std::time::Duration::from_millis(100)).await;
+                    cx.update(|_| deactivate_app());
+                }
+            })
+            .detach();
+        } else {
             cx.activate(true);
         }
 
@@ -185,8 +219,11 @@ fn main() {
             window_min_size: Some(size(px(640.), px(400.))),
             titlebar: Some(TitlebarOptions {
                 title: Some("NotePad Pro".into()),
-                ..Default::default()
+                appears_transparent: custom_titlebar(),
+                traffic_light_position: custom_titlebar().then(|| point(px(9.), px(9.))),
             }),
+            // Our title bar moves the window itself (gpui_kit's TitleBar).
+            app_owns_titlebar_drag: custom_titlebar(),
             ..Default::default()
         };
         let files = files.clone();
@@ -257,10 +294,71 @@ fn click_through(window: &Window) {
         let native: *mut AnyObject = objc2::msg_send![view, window];
         if !native.is_null() {
             let _: () = objc2::msg_send![native, setIgnoresMouseEvents: Bool::YES];
+            // A panel that only becomes key when a click needs the keyboard:
+            // with every click passing through, never.
+            let is_panel: Bool = objc2::msg_send![native, isKindOfClass: objc2::class!(NSPanel)];
+            if is_panel.as_bool() {
+                let _: () = objc2::msg_send![native, setBecomesKeyOnlyIfNeeded: Bool::YES];
+            }
+            let _: () = objc2::msg_send![native, resignKeyWindow];
         }
     }
 }
 
 #[cfg(not(target_os = "macos"))]
 fn click_through(_window: &Window) {}
+
+/// Hand activation back to the app the person was using (probe runs).
+#[cfg(target_os = "macos")]
+fn deactivate_app() {
+    use objc2::runtime::{AnyObject, Bool};
+    // SAFETY: plain AppKit messages to the shared application, main thread.
+    unsafe {
+        let app: *mut AnyObject = objc2::msg_send![objc2::class!(NSApplication), sharedApplication];
+        if app.is_null() {
+            return;
+        }
+        let active: Bool = objc2::msg_send![app, isActive];
+        if active.as_bool() {
+            let _: () = objc2::msg_send![app, deactivate];
+        }
+        let key: *mut AnyObject = objc2::msg_send![app, keyWindow];
+        if !key.is_null() {
+            let _: () = objc2::msg_send![key, resignKeyWindow];
+        }
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+fn deactivate_app() {}
+
+/// Probe output: whether this app is the active one and its window the key
+/// window (either would mean it could receive the person's typing).
+#[cfg(target_os = "macos")]
+pub fn keyboard_state(window: &Window) -> String {
+    use objc2::runtime::{AnyObject, Bool};
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    // SAFETY: AppKit queries on the main thread; the view is this window's.
+    unsafe {
+        let app: *mut AnyObject = objc2::msg_send![objc2::class!(NSApplication), sharedApplication];
+        let active: Bool = objc2::msg_send![app, isActive];
+        let mut key = false;
+        if let Ok(h) = HasWindowHandle::window_handle(window)
+            && let RawWindowHandle::AppKit(appkit) = h.as_raw()
+        {
+            let view = appkit.ns_view.as_ptr().cast::<AnyObject>();
+            let native: *mut AnyObject = objc2::msg_send![view, window];
+            if !native.is_null() {
+                let k: Bool = objc2::msg_send![native, isKeyWindow];
+                key = k.as_bool();
+            }
+        }
+        format!("app_active={} window_key={key}", active.as_bool())
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn keyboard_state(_window: &Window) -> String {
+    String::new()
+}
 

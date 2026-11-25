@@ -118,9 +118,10 @@ pub fn load(path: &Path) -> Result<LoadedFile, FileError> {
 ///
 /// - A symlink is followed: its target is replaced and the link kept.
 /// - The original's permissions are kept: the mode, and the owner when allowed
-///   (Unix); ACLs and extended attributes (macOS); the ACL, alternate data
-///   streams, creation time, encryption and compression (Windows, through
-///   `ReplaceFileW`).
+///   (Unix); ACLs and extended attributes (macOS); the ACL (explicit entries;
+///   inherited ones come from the same folder), creation time and the
+///   hidden / system / archive attributes (Windows). Not kept on Windows: the
+///   owner (it becomes the account saving) and alternate data streams.
 /// - A read-only file is refused (`FileError::ReadOnly`), and so is a file
 ///   another program holds open without letting others write
 ///   (`FileError::Locked`, after a few short retries for virus scanners).
@@ -261,8 +262,9 @@ fn file_name(path: &Path) -> String {
 
 /// Files a save of `path` left behind when it was interrupted (the app was
 /// killed or the machine lost power between writing and replacing): the new
-/// version (`.tmp`) or, on Windows, the old one (`.bak`). The file at `path` is
-/// complete either way; these may hold the only copy of the edits being saved.
+/// version (`.tmp`), or the old one (`.bak`, left by earlier versions on
+/// Windows, which replaced in two steps). The file at `path` is complete
+/// either way; these may hold the only copy of the edits being saved.
 ///
 /// Files changed in the last `min_age` are left out: another instance may be
 /// saving right now.
@@ -407,63 +409,211 @@ mod platform {
 
 #[cfg(windows)]
 mod platform {
-    use super::{Replace, retry_locked, temp_path};
-    use std::{fs, io, os::windows::ffi::OsStrExt, path::Path};
-    use windows_sys::Win32::Storage::FileSystem::{MOVEFILE_WRITE_THROUGH, MoveFileExW, ReplaceFileW};
-
-    /// `ReplaceFileW` carries the original's ACL, streams and dates over.
-    pub(super) fn copy_metadata(_from: &Path, _to: &Path, _file: &fs::File) {}
-
-    pub(super) fn discard(tmp: &Path) {
-        let _ = fs::remove_file(tmp);
-    }
+    use super::{Replace, retry_locked};
+    use std::{fs, io, os::windows::ffi::OsStrExt, os::windows::io::AsRawHandle, path::Path};
+    use windows_sys::Win32::Foundation::{HLOCAL, LocalFree};
+    use windows_sys::Win32::Security::Authorization::{
+        GetNamedSecurityInfoW, SE_FILE_OBJECT, SetNamedSecurityInfoW,
+    };
+    use windows_sys::Win32::Security::{
+        ACL, DACL_SECURITY_INFORMATION, GetSecurityDescriptorControl, PROTECTED_DACL_SECURITY_INFORMATION,
+        PSECURITY_DESCRIPTOR, SE_DACL_PROTECTED, UNPROTECTED_DACL_SECURITY_INFORMATION,
+    };
+    use windows_sys::Win32::Storage::FileSystem::{
+        DELETE, FILE_ATTRIBUTE_ARCHIVE, FILE_ATTRIBUTE_HIDDEN, FILE_ATTRIBUTE_NOT_CONTENT_INDEXED,
+        FILE_ATTRIBUTE_SYSTEM, FILE_BASIC_INFO, FILE_RENAME_INFO, FileBasicInfo, FileRenameInfoEx,
+        GetFileInformationByHandleEx, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH, MoveFileExW,
+        SetFileInformationByHandle,
+    };
 
     fn wide(p: &Path) -> Vec<u16> {
         p.as_os_str().encode_wide().chain(Some(0)).collect()
     }
 
-    const ERROR_ACCESS_DENIED: i32 = 5;
-    const ERROR_UNABLE_TO_REMOVE_REPLACED: i32 = 1175;
-    const ERROR_UNABLE_TO_MOVE_REPLACEMENT_2: i32 = 1177;
+    /// Give the new file (`to`, open as `file`) what the original has, before
+    /// it takes the original's place: the ACL, the creation time and the
+    /// hidden / system / archive attributes. Best effort, like on Unix.
+    pub(super) fn copy_metadata(from: &Path, to: &Path, file: &fs::File) {
+        copy_dacl(from, to);
+        copy_basic_info(from, file);
+    }
 
-    pub(super) fn replace(tmp: &Path, target: &Path, existing: bool) -> Result<(), Replace> {
-        let (t, r) = (wide(tmp), wide(target));
-        if !existing {
-            // SAFETY: two NUL-terminated paths.
-            let ok = unsafe { MoveFileExW(t.as_ptr(), r.as_ptr(), MOVEFILE_WRITE_THROUGH) };
-            return if ok != 0 { Ok(()) } else { Err(Replace::Failed(io::Error::last_os_error())) };
+    /// The original's explicit ACL entries; inherited entries are worked out
+    /// again from the folder (the same one), or not at all when the original
+    /// does not inherit (a protected ACL).
+    fn copy_dacl(from: &Path, to: &Path) {
+        let (f, t) = (wide(from), wide(to));
+        let mut dacl: *mut ACL = std::ptr::null_mut();
+        let mut sd: PSECURITY_DESCRIPTOR = std::ptr::null_mut();
+        // SAFETY: NUL-terminated path; out-pointers to locals; `sd` is freed
+        // with LocalFree below, and `dacl` points into it.
+        unsafe {
+            let err = GetNamedSecurityInfoW(
+                f.as_ptr(),
+                SE_FILE_OBJECT,
+                DACL_SECURITY_INFORMATION,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                &mut dacl,
+                std::ptr::null_mut(),
+                &mut sd,
+            );
+            if err != 0 || sd.is_null() {
+                return;
+            }
+            let (mut control, mut revision) = (0u16, 0u32);
+            let protected = GetSecurityDescriptorControl(sd, &mut control, &mut revision) != 0
+                && control & SE_DACL_PROTECTED != 0;
+            let inherit = if protected {
+                PROTECTED_DACL_SECURITY_INFORMATION
+            } else {
+                UNPROTECTED_DACL_SECURITY_INFORMATION
+            };
+            SetNamedSecurityInfoW(
+                t.as_ptr(),
+                SE_FILE_OBJECT,
+                DACL_SECURITY_INFORMATION | inherit,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                dacl,
+                std::ptr::null(),
+            );
+            LocalFree(sd as HLOCAL);
         }
-        // With a backup name, a failed replace leaves both files under their
-        // own names (1175, 1176), or the original under the backup name (1177).
-        let backup = temp_path(target, "bak");
-        let b = wide(&backup);
+    }
+
+    fn copy_basic_info(from: &Path, file: &fs::File) {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_READ_ATTRIBUTES: u32 = 0x80;
+        // Attributes only: works while another program has the file open.
+        let Ok(orig) = fs::OpenOptions::new()
+            .access_mode(FILE_READ_ATTRIBUTES)
+            .share_mode(7) // read, write, delete
+            .open(from)
+        else {
+            return;
+        };
+        let mut info = FILE_BASIC_INFO::default();
+        let size = std::mem::size_of::<FILE_BASIC_INFO>() as u32;
+        // SAFETY: live handles; a FILE_BASIC_INFO of the size passed.
+        unsafe {
+            if GetFileInformationByHandleEx(orig.as_raw_handle(), FileBasicInfo, (&raw mut info).cast(), size) == 0 {
+                return;
+            }
+            let keep = FILE_ATTRIBUTE_HIDDEN
+                | FILE_ATTRIBUTE_SYSTEM
+                | FILE_ATTRIBUTE_ARCHIVE
+                | FILE_ATTRIBUTE_NOT_CONTENT_INDEXED;
+            let set = FILE_BASIC_INFO {
+                CreationTime: info.CreationTime,
+                // Zero leaves a time as it is (the write time is the save's).
+                LastAccessTime: 0,
+                LastWriteTime: 0,
+                ChangeTime: 0,
+                // Zero leaves the attributes as they are.
+                FileAttributes: info.FileAttributes & keep,
+            };
+            SetFileInformationByHandle(file.as_raw_handle(), FileBasicInfo, (&raw const set).cast(), size);
+        }
+    }
+
+    /// Remove an unused temporary file. It carries the original's ACL, which
+    /// may not let us delete it; as its owner we may reset the ACL first.
+    pub(super) fn discard(tmp: &Path) {
+        if fs::remove_file(tmp).is_ok() {
+            return;
+        }
+        let t = wide(tmp);
+        // SAFETY: NUL-terminated path; a null DACL (full access) set by the
+        // file's owner.
+        unsafe {
+            SetNamedSecurityInfoW(
+                t.as_ptr(),
+                SE_FILE_OBJECT,
+                DACL_SECURITY_INFORMATION | UNPROTECTED_DACL_SECURITY_INFORMATION,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null(),
+                std::ptr::null(),
+            );
+        }
+        let _ = fs::remove_file(tmp);
+    }
+
+    const ERROR_ACCESS_DENIED: i32 = 5;
+    const ERROR_NOT_SUPPORTED: i32 = 50;
+    const ERROR_INVALID_PARAMETER: i32 = 87;
+    const FILE_RENAME_FLAG_REPLACE_IF_EXISTS: u32 = 0x1;
+    const FILE_RENAME_FLAG_POSIX_SEMANTICS: u32 = 0x2;
+
+    /// Rename `tmp` over `target` with POSIX semantics (Windows 10 1809 /
+    /// Server 2019 and later, NTFS): one step, and it works while other
+    /// programs have `target` open (IIS reading web.config, a log tail) as
+    /// long as they share delete, which almost all readers do. They keep
+    /// reading the old file; whoever opens the path next gets the new one.
+    fn posix_rename(tmp: &Path, target: &Path) -> io::Result<()> {
+        use std::os::windows::fs::OpenOptionsExt;
+        let f = fs::OpenOptions::new().access_mode(DELETE).share_mode(7).open(tmp)?;
+        let target = std::path::absolute(target)?;
+        let name: Vec<u16> = target.as_os_str().encode_wide().collect();
+        let offset = std::mem::offset_of!(FILE_RENAME_INFO, FileName);
+        let size = offset + (name.len() + 1) * 2;
+        // u64s: aligned for FILE_RENAME_INFO; zeroed, so the name ends in NUL.
+        let mut buf = vec![0u64; size.div_ceil(8)];
+        let info = buf.as_mut_ptr().cast::<FILE_RENAME_INFO>();
+        // SAFETY: `buf` is large enough and aligned for the header plus the
+        // name; the handle is open with DELETE access.
+        let ok = unsafe {
+            (*info).Anonymous.Flags = FILE_RENAME_FLAG_REPLACE_IF_EXISTS | FILE_RENAME_FLAG_POSIX_SEMANTICS;
+            (*info).RootDirectory = std::ptr::null_mut();
+            (*info).FileNameLength = (name.len() * 2) as u32;
+            let dst = buf.as_mut_ptr().cast::<u8>().add(offset).cast::<u16>();
+            std::ptr::copy_nonoverlapping(name.as_ptr(), dst, name.len());
+            SetFileInformationByHandle(f.as_raw_handle(), FileRenameInfoEx, buf.as_ptr().cast(), size as u32)
+        };
+        if ok == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // The handle now names `target`: make the rename durable.
+        let _ = f.sync_all();
+        Ok(())
+    }
+
+    fn move_file(tmp: &Path, target: &Path, existing: bool) -> io::Result<()> {
+        let (t, r) = (wide(tmp), wide(target));
+        let flags = MOVEFILE_WRITE_THROUGH | if existing { MOVEFILE_REPLACE_EXISTING } else { 0 };
+        // SAFETY: two NUL-terminated paths.
+        if unsafe { MoveFileExW(t.as_ptr(), r.as_ptr(), flags) } != 0 {
+            Ok(())
+        } else {
+            Err(io::Error::last_os_error())
+        }
+    }
+
+    /// One rename that replaces the original: there is no moment without a
+    /// file at `target` (unlike `ReplaceFileW`, which renames the original
+    /// away first, so a kill between its two steps left no file).
+    pub(super) fn replace(tmp: &Path, target: &Path, existing: bool) -> Result<(), Replace> {
         let result = retry_locked(|| {
-            // SAFETY: NUL-terminated paths; no flags, no reserved pointers.
-            let ok = unsafe { ReplaceFileW(r.as_ptr(), t.as_ptr(), b.as_ptr(), 0, std::ptr::null(), std::ptr::null()) };
-            if ok != 0 {
-                return Ok(());
+            if !existing {
+                return move_file(tmp, target, false);
             }
-            let e = io::Error::last_os_error();
-            if e.raw_os_error() == Some(ERROR_UNABLE_TO_MOVE_REPLACEMENT_2) {
-                // The original is at `backup`: put it back.
-                // SAFETY: NUL-terminated paths.
-                unsafe { MoveFileExW(b.as_ptr(), r.as_ptr(), MOVEFILE_WRITE_THROUGH) };
+            match posix_rename(tmp, target) {
+                // FAT, some network shares, older Windows: a plain replacing
+                // move (refused while another program has the file open).
+                Err(e) if matches!(e.raw_os_error(), Some(ERROR_INVALID_PARAMETER | ERROR_NOT_SUPPORTED)) => {
+                    move_file(tmp, target, true)
+                }
+                r => r,
             }
-            // Retried like a lock: a scanner holding the old file makes it fail.
-            if e.raw_os_error() == Some(ERROR_UNABLE_TO_REMOVE_REPLACED) {
-                return Err(io::Error::from_raw_os_error(32));
-            }
-            Err(e)
         });
         match result {
-            Ok(()) => {
-                let _ = fs::remove_file(&backup);
-                Ok(())
-            }
-            // No right to delete or to re-apply the ACL, or another program
-            // holds the file open without delete sharing (but with write
-            // sharing, checked before): write it in place instead.
-            Err(e) if matches!(e.raw_os_error(), Some(ERROR_ACCESS_DENIED | 32 | 33)) => {
+            Ok(()) => Ok(()),
+            // No right to replace the original, or another program holds it
+            // open without delete sharing (but with write sharing, checked
+            // before): write it in place instead (a History snapshot of the
+            // old version is kept first).
+            Err(e) if existing && matches!(e.raw_os_error(), Some(ERROR_ACCESS_DENIED | 32 | 33)) => {
                 Err(Replace::InPlace)
             }
             Err(e) => Err(Replace::Failed(e)),

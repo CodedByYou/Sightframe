@@ -92,11 +92,68 @@ pub struct BigFile {
     /// Swapped for a fresh handle when the path now names another file
     /// (log rotated by rename + recreate).
     file: RwLock<Arc<File>>,
-    /// Creation time of the file behind `file`, to notice that swap.
-    created: Mutex<Option<std::time::SystemTime>>,
+    /// Which file `file` is, to notice that swap.
+    id: Mutex<Option<FileId>>,
     encoding: Encoding,
     bom: u64,
     state: Mutex<State>,
+}
+
+/// Which file a handle is: volume and file number. Not the creation time:
+/// NTFS gives a file created under a just-renamed or deleted name (within
+/// 15 s) the old file's creation time ("tunneling"), so a log rotated by
+/// rename + recreate would look like the same file that grew.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct FileId(u64, u128);
+
+#[cfg(unix)]
+fn file_id(file: &File) -> Option<FileId> {
+    use std::os::unix::fs::MetadataExt;
+    let m = file.metadata().ok()?;
+    Some(FileId(m.dev(), m.ino() as u128))
+}
+
+#[cfg(windows)]
+fn file_id(file: &File) -> Option<FileId> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{
+        BY_HANDLE_FILE_INFORMATION, FILE_ID_INFO, FileIdInfo, GetFileInformationByHandle,
+        GetFileInformationByHandleEx,
+    };
+    let handle = file.as_raw_handle();
+    // 128-bit IDs (NTFS and ReFS; ReFS IDs do not fit the older 64-bit call).
+    let mut info = FILE_ID_INFO::default();
+    // SAFETY: a live file handle and a buffer of the size passed.
+    let ok = unsafe {
+        GetFileInformationByHandleEx(
+            handle,
+            FileIdInfo,
+            (&raw mut info).cast(),
+            std::mem::size_of::<FILE_ID_INFO>() as u32,
+        )
+    };
+    if ok != 0 {
+        return Some(FileId(
+            info.VolumeSerialNumber,
+            u128::from_le_bytes(info.FileId.Identifier),
+        ));
+    }
+    // Filesystems without FileIdInfo (FAT, some network shares).
+    let mut info = BY_HANDLE_FILE_INFORMATION::default();
+    // SAFETY: a live file handle and a struct to fill.
+    if unsafe { GetFileInformationByHandle(handle, &mut info) } == 0 {
+        return None;
+    }
+    let index = (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow);
+    Some(FileId(
+        u64::from(info.dwVolumeSerialNumber),
+        u128::from(index),
+    ))
+}
+
+#[cfg(not(any(unix, windows)))]
+fn file_id(_file: &File) -> Option<FileId> {
+    None
 }
 
 fn read_at(file: &File, buf: &mut [u8], offset: u64) -> io::Result<usize> {
@@ -119,7 +176,7 @@ impl BigFile {
         let file = File::open(path)?;
         let meta = file.metadata()?;
         let len = meta.len();
-        let created = meta.created().ok();
+        let id = file_id(&file);
         let mut head = [0u8; 3];
         let n = read_at(&file, &mut head, 0)?;
         let (encoding, bom) = match &head[..n] {
@@ -133,7 +190,7 @@ impl BigFile {
         Ok(Self {
             path: path.to_path_buf(),
             file: RwLock::new(Arc::new(file)),
-            created: Mutex::new(created),
+            id: Mutex::new(id),
             encoding,
             bom,
             state: Mutex::new(state),
@@ -269,17 +326,23 @@ impl BigFile {
     /// Check the file on disk: grown (keep indexing from where we were) or
     /// shrunk/replaced (start over).
     pub fn refresh(&self) -> io::Result<Change> {
-        let meta = std::fs::metadata(&self.path)?;
-        let len = meta.len();
+        // Opened (not just stat'ed) because Windows reports a file's ID only
+        // through a handle. Opening shares read, write and delete, so the
+        // program writing the log can still append, rename or delete it.
+        let file = File::open(&self.path)?;
+        let len = file.metadata()?.len();
         // A different file now lives at the path (renamed away and
         // recreated): read the new one from the start.
+        let id = file_id(&file);
         let replaced = {
-            let created = self.created.lock().unwrap();
-            matches!((*created, meta.created().ok()), (Some(a), Some(b)) if a != b)
+            let mut old = self.id.lock().unwrap();
+            let replaced = matches!((*old, id), (Some(a), Some(b)) if a != b);
+            if replaced {
+                *old = id;
+            }
+            replaced
         };
         if replaced {
-            let file = File::open(&self.path)?;
-            *self.created.lock().unwrap() = file.metadata()?.created().ok();
             *self.file.write().unwrap() = Arc::new(file);
         }
         let mut s = self.state.lock().unwrap();
@@ -721,12 +784,9 @@ mod tests {
         std::fs::write(&path, "old 1\nold 2\n").unwrap();
         let b = indexed(&path);
         std::fs::rename(&path, dir.path().join("app.1.log")).unwrap();
-        // Make sure the new file gets a different creation time.
-        std::thread::sleep(std::time::Duration::from_millis(20));
+        // Immediately, as log writers do: on NTFS the new file even inherits
+        // the old one's creation time.
         std::fs::write(&path, "new 1\nnew 2\nnew 3 is longer than before\n").unwrap();
-        if std::fs::metadata(&path).unwrap().created().is_err() {
-            return; // filesystem without creation times
-        }
         assert_eq!(b.refresh().unwrap(), Change::Reset);
         b.index_all(&AtomicBool::new(false)).unwrap();
         assert_eq!(b.line_count(), 3);

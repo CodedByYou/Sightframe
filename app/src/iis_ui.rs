@@ -13,13 +13,16 @@ use std::time::Duration;
 
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
+use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_kit::component::{
-    ActiveTheme as _, Disableable as _, Icon, IconName, Sizable as _, h_flex, v_flex,
+    ActiveTheme as _, Disableable as _, Icon, IconName, Selectable as _, Sizable as _, h_flex, v_flex,
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use np_iis_manager::run::{self, Source};
-use np_iis_manager::{Action, App as IisApp, Server, State};
+use np_iis_manager::{Action, App as IisApp, Change, PoolSettings, Server, State};
+
+use crate::iis_edit::Form;
 
 use crate::workspace::{TabItem, Workspace};
 
@@ -32,7 +35,49 @@ pub struct AppFiles {
     pub web_config: Option<PathBuf>,
     /// `appsettings.json` and `appsettings.*.json`.
     pub appsettings: Vec<PathBuf>,
+    /// Folders directly inside (not hidden ones), sorted; at most 200.
+    pub subfolders: Vec<SubFolder>,
+    pub subfolders_capped: bool,
 }
+
+/// A folder inside an application's folder.
+#[derive(Clone, Debug, Default)]
+pub struct SubFolder {
+    pub name: String,
+    /// Why it looks like an application of its own ("has web.config",
+    /// ".NET app", "ASP.NET bin"), or `None` (logs, static files, …).
+    pub app_hint: Option<&'static str>,
+}
+
+/// Does `dir` hold an application: a web.config, a .NET app
+/// (`*.runtimeconfig.json`), an ASP.NET `bin` folder with DLLs, or
+/// `default.aspx`? Looks at no more than 200 entries.
+fn app_hint(dir: &Path) -> Option<&'static str> {
+    let names: Vec<String> = std::fs::read_dir(dir)
+        .ok()?
+        .filter_map(|e| e.ok())
+        .take(200)
+        .map(|e| e.file_name().to_string_lossy().to_lowercase())
+        .collect();
+    if names.iter().any(|n| n == "web.config") {
+        return Some("has web.config");
+    }
+    if names.iter().any(|n| n.ends_with(".runtimeconfig.json")) {
+        return Some(".NET app");
+    }
+    if names.iter().any(|n| n == "default.aspx") {
+        return Some("ASP.NET page");
+    }
+    let bin_dlls = names.iter().any(|n| n == "bin")
+        && std::fs::read_dir(dir.join("bin")).is_ok_and(|rd| {
+            rd.filter_map(|e| e.ok()).take(200).any(|e| e.file_name().to_string_lossy().to_lowercase().ends_with(".dll"))
+        });
+    bin_dlls.then_some("ASP.NET bin")
+}
+
+/// Most folders listed per application folder (upload folders can hold
+/// thousands).
+const MAX_SUBFOLDERS: usize = 200;
 
 pub struct IisView {
     pub id: u64,
@@ -44,9 +89,16 @@ pub struct IisView {
     pub loading: bool,
     pub elevated: bool,
     pub selected: Option<String>,
+    /// The site shown in the Sites view.
+    pub selected_site: Option<String>,
     pub filter: Entity<InputState>,
     /// An action running now: (action, pool or site name).
     pub busy: Option<(Action, String)>,
+    /// Configuration changes being applied now.
+    pub applying: bool,
+    /// Bumped by every reload and change: a state poll that started before
+    /// one must not write its older copy of the server back.
+    pub generation: u64,
     _poll: Task<()>,
     _filter_sub: Subscription,
 }
@@ -70,11 +122,30 @@ fn files_for(source: &Source, server: &Server) -> Vec<AppFiles> {
                 })
                 .unwrap_or_default();
             appsettings.sort();
+            let mut names: Vec<String> = std::fs::read_dir(&folder)
+                .map(|rd| {
+                    rd.filter_map(|e| e.ok())
+                        .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
+                        .map(|e| e.file_name().to_string_lossy().into_owned())
+                        .filter(|n| !n.starts_with('.'))
+                        .take(MAX_SUBFOLDERS + 1)
+                        .collect()
+                })
+                .unwrap_or_default();
+            let subfolders_capped = names.len() > MAX_SUBFOLDERS;
+            names.truncate(MAX_SUBFOLDERS);
+            names.sort_by_key(|n| n.to_lowercase());
+            let subfolders = names
+                .into_iter()
+                .map(|name| SubFolder { app_hint: app_hint(&folder.join(&name)), name })
+                .collect();
             AppFiles {
                 exists: folder.is_dir(),
                 folder,
                 web_config,
                 appsettings,
+                subfolders,
+                subfolders_capped,
             }
         })
         .collect()
@@ -85,7 +156,7 @@ pub(crate) fn iis_available() -> bool {
     Source::detect().is_some()
 }
 
-fn state_color(state: State, cx: &App) -> Hsla {
+pub(crate) fn state_color(state: State, cx: &App) -> Hsla {
     let theme = cx.theme();
     match state {
         State::Started => theme.success,
@@ -95,7 +166,7 @@ fn state_color(state: State, cx: &App) -> Hsla {
     }
 }
 
-fn dot(color: Hsla, size: f32) -> Div {
+pub(crate) fn dot(color: Hsla, size: f32) -> Div {
     div().size(px(size)).flex_shrink_0().rounded_full().bg(color)
 }
 
@@ -122,7 +193,7 @@ impl Workspace {
             return;
         };
         let id = self.alloc_id();
-        let filter = cx.new(|cx| InputState::new(window, cx).placeholder("Filter pools, sites, folders"));
+        let filter = cx.new(|cx| InputState::new(window, cx).placeholder("Filter: name, tag, host, folder"));
         let filter_sub = cx.subscribe(&filter, |_, _, _: &InputEvent, cx| cx.notify());
         // States every 5 s, only while the tab is in front; ends with the tab.
         let poll = cx.spawn(async move |this, cx| {
@@ -131,13 +202,13 @@ impl Workspace {
                 let Ok(job) = this.update(cx, |this, _| {
                     let front = matches!(this.tabs.get(this.active), Some(TabItem::Iis(v)) if v.id == id);
                     let v = this.iis_view_mut()?;
-                    (front && v.busy.is_none() && !v.loading)
-                        .then(|| Some((v.source.clone(), v.server.clone()?)))
+                    (front && v.busy.is_none() && !v.applying && !v.loading)
+                        .then(|| Some((v.source.clone(), v.server.clone()?, v.generation)))
                         .flatten()
                 }) else {
                     break; // workspace gone
                 };
-                let Some((source, mut server)) = job else {
+                let Some((source, mut server, generation)) = job else {
                     continue;
                 };
                 let result = cx
@@ -148,7 +219,8 @@ impl Workspace {
                     if v.id != id {
                         return false;
                     }
-                    if let Ok(server) = result {
+                    // Not if IIS was read again or changed meanwhile.
+                    if let (Ok(server), true) = (result, v.generation == generation) {
                         v.server = Some(server);
                     }
                     cx.notify();
@@ -168,8 +240,11 @@ impl Workspace {
             error: None,
             loading: true,
             selected: None,
+            selected_site: None,
             filter,
             busy: None,
+            applying: false,
+            generation: 0,
             _poll: poll,
             _filter_sub: filter_sub,
         };
@@ -183,6 +258,7 @@ impl Workspace {
     pub(crate) fn iis_reload(&mut self, cx: &mut Context<Self>) {
         let Some(v) = self.iis_view_mut() else { return };
         v.loading = true;
+        v.generation += 1;
         let source = v.source.clone();
         cx.notify();
         cx.spawn(async move |this, cx| {
@@ -202,6 +278,9 @@ impl Workspace {
                         // Keep the selection; else the first pool.
                         if v.selected.as_ref().is_none_or(|s| server.pool(s).is_none()) {
                             v.selected = server.pools.first().map(|p| p.name.clone());
+                        }
+                        if v.selected_site.as_ref().is_none_or(|s| server.site(s).is_none()) {
+                            v.selected_site = server.sites.first().map(|s| s.name.clone());
                         }
                         v.server = Some(server);
                         v.files = files;
@@ -224,7 +303,7 @@ impl Workspace {
 
     /// Start / stop / recycle. Stopping or recycling asks first, naming every
     /// application it interrupts.
-    fn iis_action(&mut self, action: Action, name: String, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn iis_action(&mut self, action: Action, name: String, window: &mut Window, cx: &mut Context<Self>) {
         let Some(v) = self.iis_view_mut() else { return };
         if !v.elevated {
             self.iis_offer_elevation(window, cx);
@@ -305,6 +384,123 @@ impl Workspace {
         .detach();
     }
 
+    /// Apply configuration changes (reviewed in `iis_edit`): a backup of the
+    /// IIS configuration first, then each change; then read IIS again.
+    pub(crate) fn iis_apply(
+        &mut self,
+        changes: Vec<Change>,
+        webconfig: Option<PathBuf>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(v) = self.iis_view_mut() else { return };
+        if v.applying || v.busy.is_some() {
+            return;
+        }
+        let demo = v.source.is_demo();
+        // A new application's parent web.config first, so the child never
+        // runs with the parent's handlers. Never written for the demo (its
+        // folders are the test fixtures).
+        let mut file_note = String::new();
+        if let Some(path) = webconfig {
+            if demo {
+                file_note = format!(" (Demo: {} was not changed.)", path.display());
+            } else {
+                match self.iis_exclude_children(&path) {
+                    Ok(Some(true)) => {
+                        file_note = format!(" {} updated; History has the version before.", path.display());
+                    }
+                    Ok(Some(false)) => {
+                        file_note = format!(" {} updated (History is off in this run: no copy of the version before).", path.display());
+                    }
+                    Ok(None) => {}
+                    Err(e) => {
+                        self.notify_error(format!("Nothing was changed: {e}"), window, cx);
+                        return;
+                    }
+                }
+            }
+        }
+        let Some(v) = self.iis_view_mut() else { return };
+        let Some(mut server) = v.server.clone() else { return };
+        v.applying = true;
+        v.generation += 1;
+        let source = v.source.clone();
+        cx.notify();
+        cx.spawn_in(window, async move |this, cx| {
+            let total = changes.len();
+            let (server, result) = cx
+                .background_spawn(async move {
+                    let r = run::apply(&source, &mut server, &changes);
+                    (server, r)
+                })
+                .await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                let Some(v) = this.iis_view_mut() else { return };
+                v.applying = false;
+                v.generation += 1;
+                let demo = v.source.is_demo();
+                if demo {
+                    // The demo's state lives in memory: show the changed copy.
+                    v.files = files_for(&v.source, &server);
+                    v.server = Some(server);
+                }
+                let undo = |backup: &Option<String>| {
+                    backup
+                        .as_ref()
+                        .map(|b| format!(" IIS configuration backup: {b} (appcmd restore backup {b} undoes it)."))
+                        .unwrap_or_default()
+                };
+                match result {
+                    Ok(applied) => {
+                        let msg = format!(
+                            "Done: {} change{}.{}{}",
+                            applied.done,
+                            if applied.done == 1 { "" } else { "s" },
+                            undo(&applied.backup),
+                            file_note
+                        );
+                        this.notify_info(msg, window, cx);
+                    }
+                    Err((applied, e)) => {
+                        let msg = format!("{} of {total} changes done, then: {e}{}", applied.done, undo(&applied.backup));
+                        this.notify_error(msg, window, cx);
+                    }
+                }
+                // What IIS really holds now (a command may have done more or less).
+                if !demo {
+                    this.iis_reload(cx);
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Wrap the sections of `path` (a web.config) that child applications
+    /// would inherit, saved like an edit: refused when the file is open with
+    /// unsaved changes; History keeps the versions before and after.
+    /// `Ok(None)`: nothing needed it; `Ok(Some(kept))`: done, and whether
+    /// History has the version before.
+    fn iis_exclude_children(&mut self, path: &Path) -> Result<Option<bool>, String> {
+        let dirty = self.tabs.iter().any(|t| matches!(t, TabItem::Doc(d) if d.dirty && d.path.as_deref() == Some(path)));
+        if dirty {
+            return Err(format!("{} has unsaved changes in a tab: save or close it first", path.display()));
+        }
+        let loaded = np_core::load(path).map_err(|e| e.to_string())?;
+        if loaded.lossy {
+            return Err(format!("{} has bytes that are not valid text in its encoding", path.display()));
+        }
+        let Some(text) = np_formats::webconfig::exclude_from_children(&loaded.text)? else {
+            return Ok(None);
+        };
+        let kept = self.snapshot(path, &loaded.bytes, np_history::Reason::Manual, Some("Before adding a child application".into()));
+        let (bytes, _) =
+            np_core::save_atomic(path, &text, loaded.encoding, loaded.line_ending).map_err(|e| e.to_string())?;
+        self.snapshot(path, &bytes, np_history::Reason::Saved, None);
+        Ok(Some(kept))
+    }
+
     fn iis_offer_elevation(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let answer = window.prompt(
             PromptLevel::Info,
@@ -336,13 +532,13 @@ impl Workspace {
         .detach();
     }
 
-    fn iis_open_files(&mut self, paths: Vec<PathBuf>, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn iis_open_files(&mut self, paths: Vec<PathBuf>, window: &mut Window, cx: &mut Context<Self>) {
         for p in paths {
             self.open_path(p, window, cx);
         }
     }
 
-    fn iis_open_folder(&mut self, folder: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn iis_open_folder(&mut self, folder: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
         if !folder.is_dir() {
             self.notify_error(format!("Folder not found: {}", folder.display()), window, cx);
             return;
@@ -352,9 +548,11 @@ impl Workspace {
         cx.notify();
     }
 
-    fn iis_check_logs(&mut self, folder: PathBuf, cx: &mut Context<Self>) {
-        self.run_iis_check(Some(folder), cx);
+    pub(crate) fn iis_check_logs(&mut self, folder: PathBuf, cx: &mut Context<Self>) {
+        // Panel first: opening it checks the active file's folder, which
+        // would replace this site's result.
         self.set_panel(Some(crate::panels::Panel::Iis), cx);
+        self.run_iis_check(Some(folder), cx);
     }
 }
 
@@ -401,7 +599,48 @@ pub fn render_iis(ws: &Workspace, v: &IisView, cx: &mut Context<Workspace>) -> A
             )
         })
         .child(div().flex_1())
-        .child(div().w(px(240.)).child(Input::new(&v.filter).small().cleanable(true)))
+        .when(v.server.is_some(), |el| {
+            let by_pool = ws.settings.iis_by_pool;
+            let mode = |id: &'static str, label: &'static str, pools: bool, cx: &mut Context<Workspace>| {
+                Button::new(id).label(label).xsmall().ghost().selected(by_pool == pools).on_click(cx.listener(
+                    move |this, _, _, cx| {
+                        this.settings.iis_by_pool = pools;
+                        this.settings_dirty = true;
+                        cx.notify();
+                    },
+                ))
+            };
+            el.child(
+                h_flex()
+                    .gap_0p5()
+                    .p_0p5()
+                    .rounded(px(6.))
+                    .bg(theme.muted)
+                    .child(mode("iis-mode-sites", "Sites", false, cx))
+                    .child(mode("iis-mode-pools", "Pools", true, cx)),
+            )
+        })
+        .child(div().w(px(220.)).flex_shrink(1.).child(Input::new(&v.filter).small().cleanable(true)))
+        .when(v.server.is_some(), |el| {
+            let ws_new = cx.entity().downgrade();
+            el.child(
+                Button::new("iis-new")
+                    .icon(IconName::Plus)
+                    .label("New")
+                    .xsmall()
+                    .ghost()
+                    .disabled(v.applying)
+                    .dropdown_menu(move |menu, _, _| {
+                        let (a, b) = (ws_new.clone(), ws_new.clone());
+                        menu.item(PopupMenuItem::new("New site…").on_click(move |_, window, cx| {
+                            let _ = a.update(cx, |this, cx| this.iis_edit(Form::NewSite, None, window, cx));
+                        }))
+                        .item(PopupMenuItem::new("New application pool…").on_click(move |_, window, cx| {
+                            let _ = b.update(cx, |this, cx| this.iis_edit(Form::NewPool, None, window, cx));
+                        }))
+                    }),
+            )
+        })
         .child(
             Button::new("iis-refresh")
                 .icon(if v.loading { IconName::LoaderCircle } else { IconName::RefreshCw })
@@ -532,8 +771,48 @@ pub fn render_iis(ws: &Workspace, v: &IisView, cx: &mut Context<Workspace>) -> A
                     }))
             };
             let running = matches!(pool.state, State::Started | State::Starting);
+            let never_sleep: Vec<Change> = {
+                let settings = PoolSettings::never_sleep().changed_from(pool);
+                let mut c = Vec::new();
+                if !settings.is_empty() {
+                    c.push(Change::PoolSettings { pool: pool.name.clone(), settings });
+                }
+                c.extend(
+                    server
+                        .apps_in_pool(&pool.name)
+                        .filter(|a| a.preload != Some(true))
+                        .map(|a| Change::Preload { app: a.appcmd_id(), on: true }),
+                );
+                c
+            };
+            let pool_name = pool.name.clone();
             let actions = h_flex()
                 .gap_1p5()
+                .when(!never_sleep.is_empty(), |el| {
+                    el.child(
+                        Button::new("iis-never-sleep")
+                            .icon(IconName::Sun)
+                            .label("Never sleep")
+                            .small()
+                            .ghost()
+                            .disabled(any_busy || v.applying)
+                            .tooltip("Always running, no idle timeout, applications preloaded: no slow first request")
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.iis_review(never_sleep.clone(), window, cx)
+                            })),
+                    )
+                })
+                .child(
+                    Button::new("iis-pool-settings")
+                        .icon(IconName::Settings)
+                        .label("Settings")
+                        .small()
+                        .ghost()
+                        .disabled(any_busy || v.applying)
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.iis_edit(Form::Pool(pool_name.clone()), None, window, cx)
+                        })),
+                )
                 .when(running, |el| {
                     el.child(pool_button("iis-recycle", Action::RecyclePool, IconName::RotateCw, cx))
                         .child(pool_button("iis-stop", Action::StopPool, IconName::Square, cx))
@@ -565,18 +844,20 @@ pub fn render_iis(ws: &Workspace, v: &IisView, cx: &mut Context<Workspace>) -> A
                 .child(fact("Pipeline", pool.pipeline.clone(), false))
                 .child(fact("Runs as", pool.account(), true))
                 .child(fact("Start mode", pool.start_mode.clone(), false))
+                .child(fact("When idle", capitalize(&np_iis_manager::idle_label(pool.idle_minutes())), false))
+                .child(fact("Recycling", capitalize(&np_iis_manager::recycle_label(pool.recycle_minutes())), false))
                 .child(fact("Worker process", pids, false));
 
             let apps: Vec<(usize, &IisApp)> =
                 server.apps.iter().enumerate().filter(|(_, a)| a.pool == pool.name).collect();
-            let mut cards = v_flex().gap_2();
+            let mut cards = v_flex().rounded(theme.radius).border_1().border_color(theme.border).overflow_hidden();
             if apps.is_empty() {
                 cards = cards.child(
-                    div().text_sm().text_color(theme.muted_foreground).child("No site or application uses this pool."),
+                    div().p_3().text_sm().text_color(theme.muted_foreground).child("No site or application uses this pool."),
                 );
             }
             for (ai, app) in apps {
-                cards = cards.child(app_card(ws, v, server, ai, app, cx));
+                cards = cards.child(crate::iis_sites::app_row(v, server, ai, app, false, 0, cx));
             }
 
             v_flex()
@@ -612,6 +893,36 @@ pub fn render_iis(ws: &Workspace, v: &IisView, cx: &mut Context<Workspace>) -> A
         }
     };
 
+    // The Sites view instead (the default).
+    let (left, detail) = if ws.settings.iis_by_pool {
+        (left, detail)
+    } else {
+        let sites = div()
+            .id("iis-sites")
+            .w(px(270.))
+            .flex_shrink_0()
+            .h_full()
+            .overflow_y_scroll()
+            .border_r_1()
+            .border_color(theme.border)
+            .bg(theme.sidebar)
+            .child(
+                v_flex()
+                    .child(
+                        div()
+                            .px_4()
+                            .pt_3()
+                            .pb_1()
+                            .text_xs()
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(theme.muted_foreground)
+                            .child("SITES"),
+                    )
+                    .child(crate::iis_sites::site_list(ws, v, server, &filter, cx)),
+            );
+        (sites, crate::iis_sites::site_detail(ws, v, server, cx))
+    };
+
     v_flex()
         .size_full()
         .child(header)
@@ -626,148 +937,7 @@ pub fn render_iis(ws: &Workspace, v: &IisView, cx: &mut Context<Workspace>) -> A
         .into_any_element()
 }
 
-/// One application under the selected pool: where it lives, its addresses,
-/// its site's state, and what can be opened.
-fn app_card(
-    _ws: &Workspace,
-    v: &IisView,
-    server: &Server,
-    ai: usize,
-    app: &IisApp,
-    cx: &mut Context<Workspace>,
-) -> impl IntoElement {
-    let theme = cx.theme().clone();
-    let files = v.files.get(ai).cloned().unwrap_or_default();
-    let site = server.site(&app.site);
-    let site_state = site.map_or(State::Unknown, |s| s.state);
-    let url = site.and_then(|s| s.url(&app.path));
-    let env = np_core::detect_environment(Path::new(&app.physical_path.replace('\\', "/")))
-        .or_else(|| np_core::detect_environment(Path::new(&app.site)));
-    let any_busy = v.busy.is_some();
-    let site_busy = v.busy.as_ref().is_some_and(|(a, n)| !a.is_pool() && *n == app.site);
-
-    let site_running = matches!(site_state, State::Started | State::Starting);
-    let site_action = if site_running { Action::StopSite } else { Action::StartSite };
-    let site_name = app.site.clone();
-    // Only the root application controls its site (sub-apps share it).
-    let site_control = (app.path == "/").then(|| {
-        Button::new(("iis-site", ai))
-            .icon(if site_busy {
-                IconName::LoaderCircle
-            } else if site_running {
-                IconName::Square
-            } else {
-                IconName::Play
-            })
-            .label(if site_running { "Stop site" } else { "Start site" })
-            .xsmall()
-            .ghost()
-            .disabled(any_busy)
-            .on_click(cx.listener(move |this, _, window, cx| {
-                this.iis_action(site_action, site_name.clone(), window, cx)
-            }))
-    });
-
-    let link = |id: &'static str, icon: IconName, label: String| {
-        Button::new((id, ai)).icon(icon).label(label).xsmall().ghost()
-    };
-    let mut buttons = h_flex().gap_0p5().flex_wrap();
-    {
-        let folder = files.folder.clone();
-        buttons = buttons.child(
-            link("iis-folder", IconName::FolderOpen, "Open folder".into())
-                .disabled(!files.exists)
-                .on_click(cx.listener(move |this, _, window, cx| this.iis_open_folder(folder.clone(), window, cx))),
-        );
-    }
-    if let Some(wc) = files.web_config.clone() {
-        buttons = buttons.child(
-            link("iis-webconfig", IconName::FileText, "web.config".into())
-                .on_click(cx.listener(move |this, _, window, cx| this.iis_open_files(vec![wc.clone()], window, cx))),
-        );
-    }
-    if !files.appsettings.is_empty() {
-        let list = files.appsettings.clone();
-        let label = if list.len() == 1 { "appsettings".to_string() } else { format!("appsettings ({})", list.len()) };
-        buttons = buttons.child(
-            link("iis-appsettings", IconName::FileText, label)
-                .on_click(cx.listener(move |this, _, window, cx| this.iis_open_files(list.clone(), window, cx))),
-        );
-    }
-    if files.exists {
-        let folder = files.folder.clone();
-        buttons = buttons.child(
-            link("iis-search", IconName::Search, "Search".into())
-                .tooltip("Find in this site's folder")
-                .on_click(cx.listener(move |this, _, window, cx| {
-                    this.open_folder_search(Some(folder.clone()), window, cx)
-                })),
-        );
-        let folder = files.folder.clone();
-        buttons = buttons.child(
-            link("iis-logs", IconName::TriangleAlert, "Check log folders".into())
-                .tooltip("Log folders from web.config / appsettings / NLog, and whether the pool can write them")
-                .on_click(cx.listener(move |this, _, _, cx| this.iis_check_logs(folder.clone(), cx))),
-        );
-    }
-    if let Some(url) = url.clone() {
-        buttons = buttons.child(
-            link("iis-browse", IconName::ExternalLink, "Browse".into())
-                .tooltip(url.clone())
-                .on_click(move |_, _, cx| cx.open_url(&url)),
-        );
-    }
-
-    let mut bindings = h_flex().gap_1().flex_wrap();
-    if let Some(site) = site {
-        for b in &site.bindings {
-            bindings = bindings.child(
-                div()
-                    .px_1p5()
-                    .py_0p5()
-                    .rounded(px(4.))
-                    .bg(theme.muted)
-                    .text_xs()
-                    .font_family(theme.mono_font_family.clone())
-                    .text_color(theme.muted_foreground)
-                    .child(b.label()),
-            );
-        }
-    }
-
-    v_flex()
-        .p_3()
-        .gap_1p5()
-        .rounded(theme.radius)
-        .border_1()
-        .border_color(theme.border)
-        .bg(theme.background)
-        .child(
-            h_flex()
-                .gap_2()
-                .items_center()
-                .child(Icon::new(IconName::Globe).small().text_color(theme.muted_foreground))
-                .child(div().text_sm().font_weight(FontWeight::MEDIUM).child(app.display_name()))
-                .when_some(env, |el, e| el.child(crate::chrome::env_badge(e, &theme)))
-                .child(div().flex_1())
-                .child(
-                    h_flex()
-                        .gap_1p5()
-                        .items_center()
-                        .text_xs()
-                        .text_color(theme.muted_foreground)
-                        .child(dot(state_color(site_state, cx), 7.))
-                        .child(format!("Site {}", site_state.label().to_lowercase())),
-                )
-                .children(site_control),
-        )
-        .child(
-            div()
-                .text_xs()
-                .font_family(theme.mono_font_family.clone())
-                .text_color(if files.exists { theme.muted_foreground } else { theme.danger })
-                .child(app.physical_path.clone()),
-        )
-        .child(bindings)
-        .child(buttons)
+fn capitalize(s: &str) -> String {
+    let mut c = s.chars();
+    c.next().map(|f| f.to_uppercase().collect::<String>() + c.as_str()).unwrap_or_default()
 }

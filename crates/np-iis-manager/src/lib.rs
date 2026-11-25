@@ -5,8 +5,11 @@
 //! joining are plain functions over the XML text, so they are tested on any OS
 //! from captured output (`tests/fixtures`); only `run` talks to IIS (Windows).
 
+mod change;
 mod parse;
 pub mod run;
+
+pub use change::{Change, PoolSettings, idle_label, minutes_timespan, recycle_label, script, timespan_minutes};
 
 use std::path::PathBuf;
 
@@ -58,6 +61,13 @@ pub struct Pool {
     pub user_name: String,
     /// `OnDemand` or `AlwaysRunning`.
     pub start_mode: String,
+    /// `processModel.idleTimeout` as IIS writes it (`00:20:00`); `None` when
+    /// appcmd did not say (the server's default applies).
+    pub idle_timeout: Option<String>,
+    /// `recycling.periodicRestart.time` (`1.05:00:00`); `None` as above.
+    pub recycle_time: Option<String>,
+    pub enable_32bit: Option<bool>,
+    pub auto_start: Option<bool>,
     /// Worker process ids (`appcmd list wp`).
     pub pids: Vec<u32>,
 }
@@ -72,6 +82,20 @@ impl Pool {
             "SpecificUser" if !self.user_name.is_empty() => self.user_name.clone(),
             _ => format!(r"IIS AppPool\{}", self.name),
         }
+    }
+
+    /// Minutes without requests before the worker process stops (0 = never).
+    pub fn idle_minutes(&self) -> Option<u64> {
+        self.idle_timeout.as_deref().and_then(timespan_minutes)
+    }
+
+    pub fn recycle_minutes(&self) -> Option<u64> {
+        self.recycle_time.as_deref().and_then(timespan_minutes)
+    }
+
+    /// Started with IIS and never stopped for being idle.
+    pub fn never_sleeps(&self) -> bool {
+        self.start_mode == "AlwaysRunning" && self.idle_minutes() == Some(0)
     }
 
     pub fn runtime_label(&self) -> String {
@@ -163,6 +187,19 @@ pub struct Site {
 }
 
 impl Site {
+    /// The host names it answers to (`api.contoso.com`), or `*` for bindings
+    /// without one (every name), in binding order without repeats.
+    pub fn hosts(&self) -> Vec<String> {
+        let mut out: Vec<String> = Vec::new();
+        for b in self.bindings.iter().filter(|b| b.is_web()) {
+            let h = if b.host.is_empty() { "*".to_string() } else { b.host.to_lowercase() };
+            if !out.contains(&h) {
+                out.push(h);
+            }
+        }
+        out
+    }
+
     /// The address to open in a browser: the first https binding, else http.
     pub fn url(&self, app_path: &str) -> Option<String> {
         let web = |p: &str| self.bindings.iter().find(|b| b.protocol == p);
@@ -179,9 +216,16 @@ pub struct App {
     pub pool: String,
     /// As configured, environment variables unexpanded (`%SystemDrive%\inetpub\wwwroot`).
     pub physical_path: String,
+    /// `preloadEnabled` (Application Initialization); `None` when not reported.
+    pub preload: Option<bool>,
 }
 
 impl App {
+    /// The name appcmd uses: `Api/` for a site root, `Api/v1` below it.
+    pub fn appcmd_id(&self) -> String {
+        if self.path == "/" { format!("{}/", self.site) } else { format!("{}{}", self.site, self.path) }
+    }
+
     /// `Api` for a site root, `Api/v1` for a sub-application.
     pub fn display_name(&self) -> String {
         if self.path == "/" {
@@ -192,12 +236,25 @@ impl App {
     }
 }
 
+/// A virtual directory below an application's root (`/aspnet_client`):
+/// a URL path served from another folder, without being an application.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct VirtualDir {
+    /// The application it belongs to, as appcmd names it (`Api/`).
+    pub app: String,
+    /// Below the application: `/assets`.
+    pub path: String,
+    pub physical_path: String,
+}
+
 /// Everything appcmd reports for one server.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Server {
     pub pools: Vec<Pool>,
     pub sites: Vec<Site>,
     pub apps: Vec<App>,
+    /// Virtual directories that are not an application's root.
+    pub vdirs: Vec<VirtualDir>,
 }
 
 impl Server {
@@ -214,6 +271,7 @@ impl Server {
             pools: parse::pools(pools)?,
             sites: parse::sites(sites)?,
             apps: parse::apps(apps, vdirs)?,
+            vdirs: parse::virtual_dirs(vdirs)?,
         };
         if let Some(wps) = wps {
             server.set_worker_processes(&parse::worker_processes(wps)?);
@@ -247,6 +305,30 @@ impl Server {
         for pool in &mut self.pools {
             pool.pids = wps.iter().filter(|(_, p)| *p == pool.name).map(|(pid, _)| *pid).collect();
         }
+    }
+
+    /// What a URL path of `site` already is: an application or a virtual
+    /// directory (`None`: a plain folder, free to become an application).
+    pub fn path_taken(&self, site: &str, path: &str) -> Option<&'static str> {
+        let path = path.trim_end_matches('/');
+        let same = |a: &str| a.trim_end_matches('/').eq_ignore_ascii_case(path);
+        if self.apps.iter().any(|a| a.site == site && same(&a.path)) {
+            return Some("an application");
+        }
+        let vdir = self.vdirs.iter().any(|v| {
+            let Some(app) = self.app_by_id(&v.app) else { return false };
+            app.site == site && same(&format!("{}{}", app.path.trim_end_matches('/'), v.path))
+        });
+        vdir.then_some("a virtual directory")
+    }
+
+    /// An application by its appcmd name (`Api/`, `Api/v1`).
+    pub fn app_by_id(&self, id: &str) -> Option<&App> {
+        self.apps.iter().find(|a| a.appcmd_id().eq_ignore_ascii_case(id))
+    }
+
+    pub fn app_by_id_mut(&mut self, id: &str) -> Option<&mut App> {
+        self.apps.iter_mut().find(|a| a.appcmd_id().eq_ignore_ascii_case(id))
     }
 
     pub fn pool(&self, name: &str) -> Option<&Pool> {

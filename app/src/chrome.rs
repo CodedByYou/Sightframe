@@ -11,7 +11,8 @@ use gpui_kit::component::status_bar::StatusBar;
 use gpui_kit::component::tab::{Tab, TabBar};
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{
-    ActiveTheme as _, Icon, IconName, Selectable as _, Sizable as _, Theme, h_flex, v_flex,
+    ActiveTheme as _, Icon, IconName, Selectable as _, Sizable as _, Theme, TitleBar, h_flex,
+    v_flex,
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -34,9 +35,9 @@ fn sidebar_toggle(open: bool, cx: &mut Context<Workspace>) -> Button {
         .ghost()
         .small()
         .tooltip(if open {
-            "Hide open files (⌘B)"
+            crate::actions::keys("Hide open files (⌘B)")
         } else {
-            "Show open files (⌘B)"
+            crate::actions::keys("Show open files (⌘B)")
         })
         .on_click(cx.listener(|this, _, _, cx| this.toggle_sidebar(cx)))
 }
@@ -486,6 +487,55 @@ impl Workspace {
 
     /// Breadcrumb for the active file. The folder that tells it apart from
     /// same-named open files is highlighted; production gets a red edge.
+    /// Our own title bar (Windows; `crate::custom_titlebar`): the menus, the
+    /// window title and the caption buttons, in the theme's colours. Windows
+    /// still snaps, maximizes on double click and shows Snap Layouts, since
+    /// the bar and buttons answer its hit tests (gpui_kit's TitleBar).
+    pub(crate) fn render_title_bar(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let menu_bar = self.menu_bar.clone()?;
+        // The menus take clicks; the rest of the bar drags the window. On
+        // Windows a press inside the drag area becomes a window move unless
+        // something in front blocks it, so the menus sit in a blocking box
+        // that is only as wide as they are (estimated from the labels).
+        let names: Vec<String> = crate::actions::menus(true).iter().map(|m| m.name.to_string()).collect();
+        let menus_width: f32 = names.iter().map(|n| n.chars().count() as f32 * 7.2 + 18.).sum::<f32>()
+            + 4. * names.len().saturating_sub(1) as f32;
+        let theme = cx.theme();
+        Some(
+            TitleBar::new()
+                .child(
+                    h_flex()
+                        .h_full()
+                        .flex_1()
+                        .min_w_0()
+                        .gap_2()
+                        .child(
+                            div()
+                                .id("title-bar-menus")
+                                .h_full()
+                                .flex_shrink_0()
+                                .w(px(menus_width))
+                                .occlude()
+                                .child(menu_bar),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .text_center()
+                                .text_xs()
+                                .text_color(theme.muted_foreground)
+                                .truncate()
+                                .child(self.window_title.clone()),
+                        )
+                        // Balances the menus against the three caption buttons
+                        // (34 px each) so the title sits in the middle.
+                        .child(div().flex_shrink(1.).w(px((menus_width - 102.).max(0.)))),
+                )
+                .into_any_element(),
+        )
+    }
+
     pub(crate) fn render_path_bar(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let theme = cx.theme().clone();
         let bar = || {
@@ -835,7 +885,7 @@ impl Workspace {
                             })
                             .ghost()
                             .xsmall()
-                            .tooltip("Toggle replace (⌘⌥F)")
+                            .tooltip(crate::actions::keys("Toggle replace (⌘⌥F)"))
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.find.replace_visible = !this.find.replace_visible;
                                 cx.notify();
@@ -913,6 +963,94 @@ impl Workspace {
     }
 
     pub(crate) fn render_main(&self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        let main = self.render_main_inner(window, cx);
+        let Some(TabItem::Doc(d)) = self.tabs.get(self.active) else {
+            return main;
+        };
+        // The editor knows which squiggle the mouse is on (it updates that
+        // before this outer handler runs); show its message next to the
+        // pointer, like a tooltip, so the Health panel isn't needed for it.
+        let editor = d.editor.clone();
+        let fixes: Vec<(String, String)> = d
+            .report
+            .as_ref()
+            .map(|r| r.issues.iter().filter_map(|i| Some((i.message.clone(), i.fix.as_ref()?.label.clone()))).collect())
+            .unwrap_or_default();
+        let card = self.hover_issue.clone().map(|(message, severity, at)| {
+            let fix = fixes.iter().find(|(m, _)| m.as_str() == message.as_ref()).map(|(_, l)| l.clone());
+            use gpui_kit::component::highlighter::DiagnosticSeverity as S;
+            let theme = cx.theme();
+            let (icon, color, label) = match severity {
+                S::Error => (IconName::CircleX, theme.danger, "Error"),
+                S::Warning => (IconName::TriangleAlert, theme.warning, "Warning"),
+                S::Info => (IconName::Info, theme.info, "Info"),
+                _ => (IconName::Info, theme.muted_foreground, "Note"),
+            };
+            deferred(
+                anchored()
+                    .position(point(at.x + px(12.), at.y + px(18.)))
+                    .snap_to_window_with_margin(px(8.))
+                    .child(
+                        v_flex()
+                            .max_w(px(460.))
+                            .p_2()
+                            .gap_1()
+                            .rounded(theme.radius)
+                            .border_1()
+                            .border_color(theme.border)
+                            .bg(theme.popover)
+                            .text_color(theme.popover_foreground)
+                            .shadow_md()
+                            .font_family(theme.font_family.clone())
+                            .text_sm()
+                            .child(
+                                h_flex()
+                                    .gap_1p5()
+                                    .items_center()
+                                    .child(Icon::new(icon).xsmall().text_color(color))
+                                    .child(div().text_xs().font_weight(FontWeight::MEDIUM).text_color(color).child(label)),
+                            )
+                            .child(message)
+                            .when_some(fix, |el, label| {
+                                el.child(
+                                    div()
+                                        .pt_1()
+                                        .text_xs()
+                                        .text_color(theme.primary)
+                                        .child(format!("Fix: {label} ({})", crate::actions::keys("⌘."))),
+                                )
+                            }),
+                    ),
+            )
+            .with_priority(2)
+        });
+        div()
+            .size_full()
+            .on_mouse_move(cx.listener(move |this, e: &MouseMoveEvent, _, cx| {
+                let now = editor.read(cx).hovered_diagnostic().map(|d| (d.diagnostic.message.clone(), d.diagnostic.severity));
+                let before = this.hover_issue.as_ref().map(|(m, s, _)| (m.clone(), *s));
+                match now {
+                    Some((message, severity)) => {
+                        // Follow the pointer only for a new problem, so the
+                        // card stays put while reading it.
+                        if before.as_ref() != Some(&(message.clone(), severity)) {
+                            this.hover_issue = Some((message, severity, e.position));
+                            cx.notify();
+                        }
+                    }
+                    None if before.is_some() => {
+                        this.hover_issue = None;
+                        cx.notify();
+                    }
+                    None => {}
+                }
+            }))
+            .child(main)
+            .children(card)
+            .into_any_element()
+    }
+
+    fn render_main_inner(&self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         match self.tabs.get(self.active) {
             Some(TabItem::Log(l)) => crate::logview::render_log(self, l, window, cx),
             Some(TabItem::Doc(d)) => Editor::new(&d.editor)
@@ -994,9 +1132,9 @@ impl Workspace {
                 .xsmall()
                 .selected(open == Some(Panel::Health))
                 .tooltip(if has_issues {
-                    "Jump to the next problem (the Health panel lists them all: ⌘⇧M)"
+                    crate::actions::keys("Jump to the next problem (the Health panel lists them all: ⌘⇧M)")
                 } else {
-                    "Health (⌘⇧M)"
+                    crate::actions::keys("Health (⌘⇧M)")
                 })
                 .child(div().text_color(health_color).child(health_label))
                 .on_click(cx.listener(|this, _, window, cx| this.next_issue(window, cx))),
@@ -1023,7 +1161,7 @@ impl Workspace {
                 "sb-keys",
                 Panel::Keys,
                 div().child(keys).into_any_element(),
-                "Keys and effective settings (⌘⇧O)",
+                crate::actions::keys("Keys and effective settings (⌘⇧O)"),
             ));
         }
         if doc.path.is_some() {
@@ -1033,7 +1171,7 @@ impl Workspace {
                 div()
                     .child(format!("History {}", self.history_list.len()))
                     .into_any_element(),
-                "Versions of this file (⌘⇧Y)",
+                crate::actions::keys("Versions of this file (⌘⇧Y)"),
             ));
             let changes = match &self.track {
                 Some(t) if t.changes.is_empty() => "Changes".to_string(),
@@ -1044,13 +1182,13 @@ impl Workspace {
                 "sb-changes",
                 Panel::Changes,
                 div().child(changes).into_any_element(),
-                "Tracked folder: changes, checkpoints, restore, blame (⌘⇧K)",
+                crate::actions::keys("Tracked folder: changes, checkpoints, restore, blame (⌘⇧K)"),
             ));
             bar = bar.left(panel_button(
                 "sb-iis",
                 Panel::Iis,
                 div().child("IIS").into_any_element(),
-                "Log folders and permissions (⌘⇧I)",
+                crate::actions::keys("Log folders and permissions (⌘⇧I)"),
             ));
         }
         if doc.lossy {
@@ -1103,7 +1241,7 @@ impl Workspace {
                 .ghost()
                 .xsmall()
                 .label(format!("{size}px"))
-                .tooltip("Text size (⌘+ / ⌘− / ⌘0)")
+                .tooltip(crate::actions::keys("Text size (⌘+ / ⌘− / ⌘0)"))
                 .dropdown_menu_with_anchor(Anchor::BottomRight, move |mut menu, _, _| {
                     menu = menu.label("Text size");
                     for s in [10, 11, 12, 13, 14, 15, 16, 18, 20, 22, 24] {

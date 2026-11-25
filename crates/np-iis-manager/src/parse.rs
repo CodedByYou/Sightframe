@@ -19,7 +19,7 @@ use quick_xml::{
     events::{BytesStart, Event},
 };
 
-use crate::{App, Binding, Pool, Site, State};
+use crate::{App, Binding, Pool, Site, State, VirtualDir};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ParseError(pub String);
@@ -40,6 +40,11 @@ fn add_attrs(e: &BytesStart, prefix: &str, rec: &mut Record) -> Result<(), Parse
     for a in e.attributes() {
         let a = a.map_err(|e| ParseError(e.to_string()))?;
         let key = String::from_utf8_lossy(a.key.as_ref()).into_owned();
+        // `/config:*` prints the passwords of pools and virtual directories
+        // that run as a named account, in clear text: never keep them.
+        if key.eq_ignore_ascii_case("password") {
+            continue;
+        }
         let value = a.unescape_value().map_err(|e| ParseError(e.to_string()))?.into_owned();
         rec.entry(format!("{prefix}{key}")).or_insert(value);
     }
@@ -90,6 +95,18 @@ fn get(r: &Record, keys: &[&str]) -> String {
     keys.iter().find_map(|k| r.get(*k)).cloned().unwrap_or_default()
 }
 
+fn opt(r: &Record, key: &str) -> Option<String> {
+    r.get(key).cloned()
+}
+
+fn flag(r: &Record, key: &str) -> Option<bool> {
+    r.get(key).and_then(|v| match v.to_ascii_lowercase().as_str() {
+        "true" => Some(true),
+        "false" => Some(false),
+        _ => None,
+    })
+}
+
 pub(crate) fn pools(xml: &str) -> Result<Vec<Pool>, ParseError> {
     Ok(records(xml, "APPPOOL")?
         .into_iter()
@@ -107,6 +124,10 @@ pub(crate) fn pools(xml: &str) -> Result<Vec<Pool>, ParseError> {
                 s if s.is_empty() => "OnDemand".into(),
                 s => s,
             },
+            idle_timeout: opt(&r, "processModel.idleTimeout"),
+            recycle_time: opt(&r, "periodicRestart.time"),
+            enable_32bit: flag(&r, "add.enable32BitAppOnWin64"),
+            auto_start: flag(&r, "add.autoStart"),
             pids: Vec::new(),
         })
         .filter(|p| !p.name.is_empty())
@@ -169,6 +190,22 @@ pub(crate) fn apps(apps_xml: &str, vdirs_xml: &str) -> Result<Vec<App>, ParseErr
                 path,
                 pool: get(&r, &["APPPOOL.NAME"]),
                 physical_path,
+                preload: flag(&r, "application.preloadEnabled"),
+            })
+        })
+        .collect())
+}
+
+/// Virtual directories other than an application's root (`path` not `/`).
+pub(crate) fn virtual_dirs(xml: &str) -> Result<Vec<VirtualDir>, ParseError> {
+    Ok(records(xml, "VDIR")?
+        .into_iter()
+        .filter_map(|r| {
+            let path = get(&r, &["path"]);
+            (!matches!(path.as_str(), "" | "/")).then(|| VirtualDir {
+                app: get(&r, &["APP.NAME"]),
+                path,
+                physical_path: get(&r, &["physicalPath"]),
             })
         })
         .collect())

@@ -1,5 +1,14 @@
 # Windows release: portable exe and enterprise scanning
 
+## Building on Windows
+
+Clone into a short folder such as `C:\src\NotePadPro`, or turn on long paths
+with `git config --global core.longpaths true`. Tracked paths are up to 96
+characters (the IIS demo fixtures, the editor's `text_wrapper` modules).
+Cargo's `target\…\build\<crate>-<hash>\out` folders go deeper than that.
+Under a long folder such as a deep Desktop or OneDrive path, the checkout
+then fails with "Filename too long" (Windows' 260-character limit).
+
 ## One portable file
 
 - **No installer and no runtime to install.** The C runtime is linked
@@ -39,7 +48,7 @@ What a security team usually checks, and where the app stands:
 | Known-vulnerable dependencies | `cargo audit` (RustSec database). Not run yet. |
 | Licenses, crate sources | `cargo deny check` with `deny.toml`. Not run yet. |
 | SBOM | `cargo cyclonedx --format json` produces a CycloneDX bill of materials for the scanner. Not set up yet. |
-| Code signing | Unsigned. Sign with the organisation's Authenticode certificate: `signtool sign /fd SHA256 /tr <timestamp-url> /td SHA256 notepadpro.exe`. Unsigned exes trigger SmartScreen and are blocked by many AppLocker / WDAC policies. |
+| Code signing | Unsigned. Sign with the organisation's Authenticode certificate: `signtool sign /fd SHA256 /tr <timestamp-url> /td SHA256 notepadpro.exe`. Unsigned exes trigger SmartScreen and are blocked by many AppLocker / WDAC policies. Seen on a Windows 11 PC with Smart App Control on: Windows blocked even cargo's unsigned build scripts (CodeIntegrity event 3077, os error 4551), so that machine can neither build the app nor run an unsigned copy. |
 | Version information | No version resource or manifest is embedded yet. Some scanners and AppLocker publisher rules read the version resource. Adding one needs a Windows build to test (`winresource` in a `build.rs`), so it was left out rather than risk breaking the first Windows build. |
 | Defender / AV | Scan the built exe before shipping. |
 

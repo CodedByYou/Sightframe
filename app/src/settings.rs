@@ -37,6 +37,21 @@ pub struct Settings {
     pub font_size: Option<f32>,
     pub sidebar_width: f32,
     pub panel_width: f32,
+    /// IIS tab: Sites or Pools first.
+    pub iis_by_pool: bool,
+    /// IIS tab: plain folders shown under each application.
+    pub iis_show_folders: bool,
+    /// IIS sites the user named or tagged (site names are often unhelpful),
+    /// by site name. Only in this app's settings; IIS is not changed.
+    pub iis_sites: std::collections::BTreeMap<String, SiteNote>,
+}
+
+/// A friendlier name and tags for an IIS site.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SiteNote {
+    pub label: String,
+    pub tags: Vec<String>,
 }
 
 impl Default for Settings {
@@ -54,6 +69,9 @@ impl Default for Settings {
             font_size: None,
             sidebar_width: 230.,
             panel_width: 380.,
+            iis_by_pool: false,
+            iis_show_folders: false,
+            iis_sites: Default::default(),
         }
     }
 }

@@ -583,6 +583,10 @@ pub struct InputBaseState<M: InputModeKind> {
 
     /// Diagnostic currently requested by pointer hover; applications render it.
     pub(super) diagnostic_popover: Option<Rc<crate::input::DiagnosticEntry>>,
+    /// NotePad Pro patch: whether `diagnostic_popover()` offers it to the
+    /// built-in popover (off when the application draws its own, read through
+    /// `hovered_diagnostic()`).
+    pub(super) builtin_diagnostic_popover: bool,
 
     context_menu_handler: Option<
         Rc<dyn Fn(NativeMenu, InputContextMenuCapabilities, Point<Pixels>, &mut Window, &mut App)>,
@@ -836,7 +840,24 @@ impl<M: InputModeKind> InputBaseState<M> {
     }
 
     pub fn diagnostic_popover(&self) -> Option<Rc<crate::input::DiagnosticEntry>> {
+        // NotePad Pro patch: nothing for the built-in popover when turned off.
+        if !self.builtin_diagnostic_popover {
+            return None;
+        }
         self.diagnostic_popover.clone()
+    }
+
+    /// NotePad Pro patch: the diagnostic under the pointer, whether or not
+    /// the built-in popover shows it.
+    pub fn hovered_diagnostic(&self) -> Option<Rc<crate::input::DiagnosticEntry>> {
+        self.diagnostic_popover.clone()
+    }
+
+    /// NotePad Pro patch: `false` when the application shows hovered
+    /// diagnostics itself (`hovered_diagnostic`).
+    pub fn builtin_diagnostic_popover(mut self, on: bool) -> Self {
+        self.builtin_diagnostic_popover = on;
+        self
     }
 
     pub fn presentation(&self) -> InputPresentation {
@@ -1077,6 +1098,7 @@ impl<M: InputModeKind> InputBaseState<M> {
             accessibility: None,
             scrollbar_renderer: None,
             diagnostic_popover: None,
+            builtin_diagnostic_popover: true,
             context_menu_handler: None,
             pending_context_menu: None,
             context_menu_offset: None,

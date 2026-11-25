@@ -120,7 +120,10 @@ impl Workspace {
             let folder = np_core::display_path(view.tracker.root());
             view.deleted_alerted = n;
             self.notify_error(
-                format!("{n} tracked file(s) were deleted in {folder}. Open Changes (⌘⇧K) to restore them."),
+                format!(
+                    "{n} tracked file(s) were deleted in {folder}. Open Changes ({}) to restore them.",
+                    crate::actions::keys("⌘⇧K")
+                ),
                 window,
                 cx,
             );

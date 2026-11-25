@@ -35,6 +35,7 @@ actions!(
         EditConnectionString,
         AddConnectionString,
         SavedConnections,
+        QuickFix,
         ShowChanges,
         TrackFolder,
         OpenFolder,
@@ -114,6 +115,8 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("escape", CloseFind, Some("FindBar")),
         KeyBinding::new("escape", CloseGoTo, Some("GoToBar")),
         KeyBinding::new(k("secondary-b"), ToggleSidebar, ws),
+        KeyBinding::new(k("secondary-."), QuickFix, ws),
+        KeyBinding::new(k("secondary-."), QuickFix, input),
         KeyBinding::new("alt-shift-f", FormatDocument, ws),
         KeyBinding::new("alt-shift-f", FormatDocument, input),
         KeyBinding::new("ctrl-g", GoToLine, ws),
@@ -141,83 +144,150 @@ pub fn bind_keys(cx: &mut App) {
     ]);
 }
 
-pub fn menus() -> Vec<Menu> {
-    vec![
-        Menu::new("NotePad Pro").items([
-            MenuItem::action("Theme…", ChooseTheme),
-            MenuItem::action("Toggle Light / Dark", ToggleTheme),
-            MenuItem::separator(),
+/// A shortcut hint written the macOS way ("Health (⌘⇧M)"), as Windows writes
+/// it elsewhere ("Health (Ctrl+Shift+M)"). Each distinct text is converted
+/// once and kept, so callers keep plain `&'static str`s.
+pub fn keys(mac: &'static str) -> &'static str {
+    if cfg!(target_os = "macos") {
+        return mac;
+    }
+    static DONE: std::sync::Mutex<Vec<(&'static str, &'static str)>> = std::sync::Mutex::new(Vec::new());
+    let mut done = DONE.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((_, win)) = done.iter().find(|(m, _)| *m == mac) {
+        return win;
+    }
+    let win: &'static str = Box::leak(windows_keys(mac).into_boxed_str());
+    done.push((mac, win));
+    win
+}
+
+fn windows_keys(mac: &str) -> String {
+    let mut out = String::with_capacity(mac.len() + 8);
+    for c in mac.chars() {
+        match c {
+            '⌘' => out.push_str("Ctrl+"),
+            '⇧' => out.push_str("Shift+"),
+            '⌥' => out.push_str("Alt+"),
+            '−' => out.push('-'),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+
+/// The menus. `windows` lays them out the Windows way (in the title bar):
+/// no app menu, Exit at the bottom of File, the theme under View and the
+/// Explorer entries under Tools.
+pub fn menus(windows: bool) -> Vec<Menu> {
+    let mut file = vec![
+        MenuItem::action("New", NewFile),
+        MenuItem::action("Open…", OpenFile),
+        MenuItem::action("Open Folder…", OpenFolder),
+        MenuItem::action("Track Folder…", TrackFolder),
+        MenuItem::action("Reopen Closed Tab", ReopenClosedTab),
+        MenuItem::separator(),
+        MenuItem::action("Save", Save),
+        MenuItem::action("Save As…", SaveAs),
+        MenuItem::action("Save All", SaveAll),
+        MenuItem::separator(),
+        MenuItem::action("Copy Full Path", CopyPath),
+        MenuItem::action("Reveal in Folder", RevealInFolder),
+        MenuItem::separator(),
+        MenuItem::action("Close Tab", CloseTab),
+    ];
+    let mut view = vec![
+        MenuItem::action("Open Files Sidebar", ToggleSidebar),
+        MenuItem::action("Zoom In", ZoomIn),
+        MenuItem::action("Zoom Out", ZoomOut),
+        MenuItem::action("Actual Size", ZoomReset),
+        MenuItem::separator(),
+        MenuItem::action("Health", ShowHealth),
+        MenuItem::action("Keys", ShowKeys),
+        MenuItem::action("History", ShowHistory),
+        MenuItem::action("IIS Check", ShowIis),
+        MenuItem::action("IIS Pools and Sites", OpenIisManager),
+        MenuItem::action("Changes (tracked folder)", ShowChanges),
+        MenuItem::action("Hide Panel", HidePanel),
+        MenuItem::separator(),
+        MenuItem::action("Next Tab", NextTab),
+        MenuItem::action("Previous Tab", PrevTab),
+    ];
+    let theme = [
+        MenuItem::action("Theme…", ChooseTheme),
+        MenuItem::action("Toggle Light / Dark", ToggleTheme),
+    ];
+    let system = || {
+        vec![
             #[cfg(windows)]
             MenuItem::action("Add to Explorer “Open with” menu", AddToExplorer),
             #[cfg(windows)]
             MenuItem::action("Remove from Explorer menu", RemoveFromExplorer),
             MenuItem::action("Set as Default Editor…", DefaultApps),
+        ]
+    };
+    let mut menus = Vec::new();
+    if windows {
+        file.extend([MenuItem::separator(), MenuItem::action("Exit", Quit)]);
+        view.push(MenuItem::separator());
+        view.extend(theme);
+    } else {
+        let mut app: Vec<MenuItem> = theme.into();
+        app.push(MenuItem::separator());
+        app.extend(system());
+        app.extend([
             MenuItem::separator(),
             MenuItem::action("Quit NotePad Pro", Quit),
-        ]),
-        Menu::new("File").items([
-            MenuItem::action("New", NewFile),
-            MenuItem::action("Open…", OpenFile),
-            MenuItem::action("Open Folder…", OpenFolder),
-            MenuItem::action("Track Folder…", TrackFolder),
-            MenuItem::action("Reopen Closed Tab", ReopenClosedTab),
-            MenuItem::separator(),
-            MenuItem::action("Save", Save),
-            MenuItem::action("Save As…", SaveAs),
-            MenuItem::action("Save All", SaveAll),
-            MenuItem::separator(),
-            MenuItem::action("Copy Full Path", CopyPath),
-            MenuItem::action("Reveal in Folder", RevealInFolder),
-            MenuItem::separator(),
-            MenuItem::action("Close Tab", CloseTab),
-        ]),
-        Menu::new("Edit").items([
-            MenuItem::action("Find", Find),
-            MenuItem::action("Find and Replace", FindReplace),
-            MenuItem::action("Find Next", FindNext),
-            MenuItem::action("Find Previous", FindPrev),
-            MenuItem::action("Find in Folder…", FindInFolder),
-            MenuItem::separator(),
-            MenuItem::action("Go to Line…", GoToLine),
-            MenuItem::separator(),
-            MenuItem::action("Edit Connection String…", EditConnectionString),
-            MenuItem::action("Add Connection String…", AddConnectionString),
-            MenuItem::action("Saved Connection Strings…", SavedConnections),
-        ]),
-        Menu::new("Format").items([
-            MenuItem::action("Format Document", FormatDocument),
-            MenuItem::action("Minify JSON", MinifyDocument),
-            MenuItem::action("Expand Object to Lines", ExpandNode),
-            MenuItem::action("Collapse Object to One Line", CollapseNode),
-            MenuItem::separator(),
-            MenuItem::action("Fold All", FoldAll),
-            MenuItem::action("Unfold All", UnfoldAll),
-            MenuItem::separator(),
-            MenuItem::action("Toggle Word Wrap", ToggleWordWrap),
-        ]),
-        Menu::new("Compare").items([
-            MenuItem::action("Compare with File…", CompareWithFile),
-            MenuItem::action("Compare with Open Tab…", CompareWithTab),
-            MenuItem::action("Compare with Saved Version", CompareWithSaved),
-            MenuItem::separator(),
-            MenuItem::action("Take Snapshot…", TakeSnapshot),
-        ]),
-        Menu::new("View").items([
-            MenuItem::action("Open Files Sidebar", ToggleSidebar),
-            MenuItem::action("Zoom In", ZoomIn),
-            MenuItem::action("Zoom Out", ZoomOut),
-            MenuItem::action("Actual Size", ZoomReset),
-            MenuItem::separator(),
-            MenuItem::action("Health", ShowHealth),
-            MenuItem::action("Keys", ShowKeys),
-            MenuItem::action("History", ShowHistory),
-            MenuItem::action("IIS Check", ShowIis),
-            MenuItem::action("IIS Pools and Sites", OpenIisManager),
-            MenuItem::action("Changes (tracked folder)", ShowChanges),
-            MenuItem::action("Hide Panel", HidePanel),
-            MenuItem::separator(),
-            MenuItem::action("Next Tab", NextTab),
-            MenuItem::action("Previous Tab", PrevTab),
-        ]),
-    ]
+        ]);
+        menus.push(Menu::new("NotePad Pro").items(app));
+    }
+    menus.push(Menu::new("File").items(file));
+    menus.push(Menu::new("Edit").items([
+        MenuItem::action("Find", Find),
+        MenuItem::action("Find and Replace", FindReplace),
+        MenuItem::action("Find Next", FindNext),
+        MenuItem::action("Find Previous", FindPrev),
+        MenuItem::action("Find in Folder…", FindInFolder),
+        MenuItem::separator(),
+        MenuItem::action("Go to Line…", GoToLine),
+        MenuItem::action("Quick Fix", QuickFix),
+        MenuItem::separator(),
+        MenuItem::action("Edit Connection String…", EditConnectionString),
+        MenuItem::action("Add Connection String…", AddConnectionString),
+        MenuItem::action("Saved Connection Strings…", SavedConnections),
+    ]));
+    menus.push(Menu::new("Format").items([
+        MenuItem::action("Format Document", FormatDocument),
+        MenuItem::action("Minify JSON", MinifyDocument),
+        MenuItem::action("Expand Object to Lines", ExpandNode),
+        MenuItem::action("Collapse Object to One Line", CollapseNode),
+        MenuItem::separator(),
+        MenuItem::action("Fold All", FoldAll),
+        MenuItem::action("Unfold All", UnfoldAll),
+        MenuItem::separator(),
+        MenuItem::action("Toggle Word Wrap", ToggleWordWrap),
+    ]));
+    menus.push(Menu::new("Compare").items([
+        MenuItem::action("Compare with File…", CompareWithFile),
+        MenuItem::action("Compare with Open Tab…", CompareWithTab),
+        MenuItem::action("Compare with Saved Version", CompareWithSaved),
+        MenuItem::separator(),
+        MenuItem::action("Take Snapshot…", TakeSnapshot),
+    ]));
+    menus.push(Menu::new("View").items(view));
+    if windows {
+        menus.push(Menu::new("Tools").items(system()));
+    }
+    menus
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn shortcut_hints_read_the_windows_way() {
+        assert_eq!(super::windows_keys("Health (⌘⇧M)"), "Health (Ctrl+Shift+M)");
+        assert_eq!(super::windows_keys("Toggle replace (⌘⌥F)"), "Toggle replace (Ctrl+Alt+F)");
+        assert_eq!(super::windows_keys("Text size (⌘+ / ⌘− / ⌘0)"), "Text size (Ctrl++ / Ctrl+- / Ctrl+0)");
+        assert_eq!(super::windows_keys("⌘O"), "Ctrl+O");
+    }
 }

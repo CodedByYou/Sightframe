@@ -6,7 +6,7 @@
 
 use std::path::{Path, PathBuf};
 
-use crate::{Action, Server};
+use crate::{Action, Change, Server};
 
 /// Where pools and sites come from.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -32,6 +32,127 @@ impl Source {
     pub fn is_demo(&self) -> bool {
         matches!(self, Source::Fixtures(_))
     }
+}
+
+/// Whether IIS's WebDAV Publishing feature is installed here; `None`
+/// without IIS on this machine. Read once.
+///
+/// IIS's own list of modules (`applicationHost.config`, readable as
+/// administrator) says it as soon as the feature is added or removed; the
+/// module's file (`inetsrv\webdav.dll`), the fallback, stays on disk after
+/// an uninstall until the server restarts.
+pub fn webdav_installed() -> Option<bool> {
+    static ANSWER: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+    *ANSWER.get_or_init(|| {
+        let appcmd = appcmd_path().filter(|p| p.is_file())?;
+        let inetsrv = appcmd.parent()?;
+        match std::fs::read_to_string(inetsrv.join("config").join("applicationHost.config")) {
+            Ok(config) => Some(webdav_registered(&config)),
+            Err(_) => Some(inetsrv.join("webdav.dll").is_file()),
+        }
+    })
+}
+
+/// What this IIS server has, for checking a web.config against it
+/// (modules, ARR's proxy switch, .NET runtimes, .NET Framework). `None`
+/// without IIS on this machine. Read once per run.
+pub fn server_facts() -> Option<&'static np_formats::webconfig::ServerFacts> {
+    static FACTS: std::sync::OnceLock<Option<np_formats::webconfig::ServerFacts>> = std::sync::OnceLock::new();
+    FACTS
+        .get_or_init(|| {
+            let appcmd = appcmd_path().filter(|p| p.is_file())?;
+            let inetsrv = appcmd.parent()?;
+            // Readable as administrator only; without it, no module guesses.
+            let config = std::fs::read_to_string(inetsrv.join("config").join("applicationHost.config")).ok();
+            Some(np_formats::webconfig::ServerFacts {
+                modules: config.as_deref().map(global_modules),
+                proxy_enabled: config.as_deref().map(proxy_enabled),
+                runtimes: dotnet_runtimes(),
+                netfx_release: netfx_release(),
+            })
+        })
+        .as_ref()
+}
+
+/// The names in `<globalModules>` of applicationHost.config.
+pub fn global_modules(application_host_config: &str) -> Vec<String> {
+    let Some(start) = application_host_config.find("<globalModules") else {
+        return Vec::new();
+    };
+    let rest = &application_host_config[start..];
+    let block = &rest[..rest.find("</globalModules>").unwrap_or(rest.len())];
+    block
+        .split("<add ")
+        .skip(1)
+        .filter_map(|a| {
+            let at = a.find("name=\"")? + 6;
+            Some(a[at..at + a[at..].find('"')?].to_string())
+        })
+        .collect()
+}
+
+/// Is Application Request Routing's proxy on (`<proxy enabled="true">`)?
+pub fn proxy_enabled(application_host_config: &str) -> bool {
+    application_host_config
+        .split("<proxy")
+        .skip(1)
+        .filter(|t| t.starts_with(' ') || t.starts_with('>') || t.starts_with('/'))
+        .any(|t| t[..t.find('>').unwrap_or(t.len())].contains("enabled=\"true\""))
+}
+
+/// Installed .NET runtimes, from `%ProgramFiles%\dotnet\shared\<name>\<version>`.
+fn dotnet_runtimes() -> Option<Vec<(String, String)>> {
+    let root = std::env::var_os("ProgramFiles")?;
+    let shared = Path::new(&root).join("dotnet").join("shared");
+    let mut out = Vec::new();
+    for fw in std::fs::read_dir(&shared).into_iter().flatten().flatten() {
+        let name = fw.file_name().to_string_lossy().into_owned();
+        for v in std::fs::read_dir(fw.path()).into_iter().flatten().flatten() {
+            if v.path().is_dir() {
+                out.push((name.clone(), v.file_name().to_string_lossy().into_owned()));
+            }
+        }
+    }
+    Some(out)
+}
+
+/// .NET Framework 4.x: `Release` under `HKLM\SOFTWARE\Microsoft\NET Framework Setup\NDP\v4\Full`.
+fn netfx_release() -> Option<u32> {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::System::Registry::{HKEY_LOCAL_MACHINE, RRF_RT_REG_DWORD, RegGetValueW};
+        let wide = |s: &str| s.encode_utf16().chain(Some(0)).collect::<Vec<u16>>();
+        let (key, value) = (wide(r"SOFTWARE\Microsoft\NET Framework Setup\NDP\v4\Full"), wide("Release"));
+        let mut data: u32 = 0;
+        let mut size = std::mem::size_of::<u32>() as u32;
+        // SAFETY: NUL-terminated strings; a u32 buffer of the size passed.
+        let err = unsafe {
+            RegGetValueW(
+                HKEY_LOCAL_MACHINE,
+                key.as_ptr(),
+                value.as_ptr(),
+                RRF_RT_REG_DWORD,
+                std::ptr::null_mut(),
+                (&raw mut data).cast(),
+                &mut size,
+            )
+        };
+        (err == 0).then_some(data)
+    }
+    #[cfg(not(windows))]
+    {
+        None
+    }
+}
+
+/// Is the WebDAV module among IIS's global modules?
+pub fn webdav_registered(application_host_config: &str) -> bool {
+    let Some(start) = application_host_config.find("<globalModules") else {
+        return false;
+    };
+    let rest = &application_host_config[start..];
+    let end = rest.find("</globalModules>").unwrap_or(rest.len());
+    rest[..end].contains("\"WebDAVModule\"")
 }
 
 /// `%windir%\system32\inetsrv\appcmd.exe` (Windows only).
@@ -88,9 +209,9 @@ fn read(dir: &Path, name: &str) -> Result<String, String> {
 pub fn load(source: &Source) -> Result<Server, String> {
     let (pools, sites, apps, vdirs, wps) = match source {
         Source::Appcmd => (
-            appcmd(&["list", "apppool", "/config", "/xml"])?,
+            appcmd(&["list", "apppool", "/config:*", "/xml"])?,
             appcmd(&["list", "site", "/xml"])?,
-            appcmd(&["list", "app", "/xml"])?,
+            appcmd(&["list", "app", "/config:*", "/xml"])?,
             appcmd(&["list", "vdir", "/xml"])?,
             appcmd(&["list", "wp", "/xml"]).ok(),
         ),
@@ -128,6 +249,46 @@ pub fn perform(source: &Source, server: &mut Server, action: Action, name: &str)
     }
     action.apply(server, name);
     Ok(())
+}
+
+/// What `apply` got done.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Applied {
+    /// The IIS configuration backup taken first (`appcmd restore backup <name>`
+    /// puts everything back as it was).
+    pub backup: Option<String>,
+    /// Changes completed, in order.
+    pub done: usize,
+}
+
+/// Apply `changes` in order. On a real IIS: first a configuration backup,
+/// then each change's commands; it stops at the first command that fails
+/// (the error says which changes were done). `server` gets every completed
+/// change; read IIS again afterwards for what it really holds now.
+pub fn apply(source: &Source, server: &mut Server, changes: &[Change]) -> Result<Applied, (Applied, String)> {
+    let mut applied = Applied::default();
+    if let Source::Appcmd = source {
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs());
+        let name = format!("NotePadPro-{stamp}");
+        appcmd(&["add", "backup", &name])
+            .map_err(|e| (applied.clone(), format!("Nothing was changed: the IIS backup failed ({e})")))?;
+        applied.backup = Some(name);
+    }
+    for change in changes {
+        if let Source::Appcmd = source {
+            for args in change.commands() {
+                let args: Vec<&str> = args.iter().map(String::as_str).collect();
+                if let Err(e) = appcmd(&args) {
+                    return Err((applied, e));
+                }
+            }
+        }
+        change.apply(server);
+        applied.done += 1;
+    }
+    Ok(applied)
 }
 
 /// Whether this process can change IIS (an elevated administrator).

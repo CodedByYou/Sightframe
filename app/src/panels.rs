@@ -241,6 +241,27 @@ fn render_health(ws: &Workspace, cx: &mut Context<Workspace>) -> AnyElement {
                                 })
                                 .child(format!("line {}, column {}", line + 1, col + 1)),
                         )
+                        // A quick fix: what it does, and a button that does it.
+                        .when_some(issue.fix.clone(), |el, fix| {
+                            let message = issue.message.clone();
+                            el.child(
+                                h_flex()
+                                    .gap_2()
+                                    .items_center()
+                                    .child(
+                                        Button::new(("issue-fix", i))
+                                            .label("Apply fix")
+                                            .xsmall()
+                                            .primary()
+                                            .tooltip(crate::actions::keys("Quick Fix at the cursor: ⌘."))
+                                            .on_click(cx.listener(move |this, _, window, cx| {
+                                                cx.stop_propagation();
+                                                this.apply_quick_fix(Some(message.clone()), window, cx)
+                                            })),
+                                    )
+                                    .child(div().flex_1().min_w_0().text_xs().text_color(theme.muted_foreground).child(fix.label.clone())),
+                            )
+                        })
                         // The second place (where an unclosed `{` or tag opened).
                         .when_some(issue.related.clone(), |el, r| {
                             let (rl, rc) = (r.line, r.column);
@@ -413,6 +434,7 @@ fn render_keys(ws: &Workspace, _window: &mut Window, cx: &mut Context<Workspace>
                         .then(|| r.path.clone());
                         let view = view.clone();
                         let view_edit = view.clone();
+                        let conn_row = conn.clone();
                         h_flex()
                             .id(("key", i))
                             .w_full()
@@ -422,11 +444,18 @@ fn render_keys(ws: &Workspace, _window: &mut Window, cx: &mut Context<Workspace>
                             .items_center()
                             .cursor_pointer()
                             .hover(|s| s.bg(theme.sidebar_accent))
+                            // Go to the key; a connection string also opens its editor.
                             .on_click(move |_, window, cx| {
                                 let file = file.clone();
+                                let conn = conn_row.clone();
                                 view.update(cx, |this, cx| match file {
                                     Some(f) => this.open_at(f, line, window, cx),
-                                    None => this.go_to(line, 0, window, cx),
+                                    None => {
+                                        this.go_to(line, 0, window, cx);
+                                        if let Some(path) = conn {
+                                            this.edit_connection_string(Some(path), window, cx);
+                                        }
+                                    }
                                 });
                             })
                             .child(
@@ -495,9 +524,10 @@ fn render_keys(ws: &Workspace, _window: &mut Window, cx: &mut Context<Workspace>
                                 el.child(
                                     Button::new(("edit-conn", i))
                                         .icon(IconName::Settings)
+                                        .label("Edit")
                                         .ghost()
                                         .xsmall()
-                                        .tooltip("Edit connection string")
+                                        .tooltip("Edit connection string (or click the row)")
                                         .on_click(move |_, window, cx| {
                                             cx.stop_propagation();
                                             let path = path.clone();
@@ -874,7 +904,7 @@ fn render_iis(ws: &Workspace, cx: &mut Context<Workspace>) -> AnyElement {
     let mut targets = v_flex().gap_2();
     if state.targets.is_empty() {
         targets = targets.child(empty(
-            "No log folders configured (looked at web.config aspNetCore stdoutLogFile, appsettings*.json Serilog file sinks, NLog.config).",
+            "No log folders found for this site. Looked for: the ASP.NET Core module's stdoutLogFile in web.config, Serilog file sinks in appsettings*.json, and file targets in NLog.config. If the app logs elsewhere (Windows Event Log, a database, a service), there is no folder to check.",
             cx,
         ));
     }
