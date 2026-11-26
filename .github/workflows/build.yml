@@ -1,0 +1,111 @@
+# Build Sightframe, run the tests, start the built app once (probe mode:
+# it opens a sample file, prints its startup times and quits), and keep the
+# build as a download.
+#
+# Windows (the target) runs on every push to main and on pull requests.
+# macOS runs only when started by hand (Actions > Build > Run workflow, tick
+# macOS): its runner minutes count ten times on a private repository.
+name: Build
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      macos:
+        description: Also build and run on macOS
+        type: boolean
+        default: false
+
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Clippy
+        run: cargo clippy --workspace --all-targets
+
+      - name: Tests
+        run: cargo test --workspace
+
+      - name: Build (release)
+        run: cargo build --release -p notepadpro
+
+      - name: Start the app once
+        shell: pwsh
+        run: |
+          $env:NOTEPADPRO_STARTUP_PROBE = '1'
+          $p = Start-Process -FilePath target\release\notepadpro.exe `
+            -ArgumentList 'samples\deploy\prod\Api\web.config' `
+            -RedirectStandardOutput probe.txt -RedirectStandardError probe-err.txt -PassThru -NoNewWindow
+          if (-not $p.WaitForExit(90000)) { $p.Kill(); throw 'The app did not finish its probe run in 90 s' }
+          Get-Content probe.txt
+          if (-not (Select-String -Path probe.txt -Pattern '^ready_ms=' -Quiet)) {
+            Get-Content probe-err.txt
+            throw 'The app did not report ready_ms'
+          }
+
+      - name: Package
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force dist | Out-Null
+          Copy-Item target\release\notepadpro.exe dist\
+          Compress-Archive -Path dist\* -DestinationPath Sightframe-windows-x64.zip
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Sightframe-windows-x64
+          path: Sightframe-windows-x64.zip
+          retention-days: 14
+
+  macos:
+    if: github.event_name == 'workflow_dispatch' && inputs.macos
+    runs-on: macos-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Clippy
+        run: cargo clippy --workspace --all-targets
+
+      - name: Tests
+        run: cargo test --workspace
+
+      - name: Build the app bundle (release)
+        run: scripts/bundle-macos.sh release
+
+      - name: Start the app once
+        run: |
+          NOTEPADPRO_STARTUP_PROBE=1 perl -e 'alarm 90; exec @ARGV' \
+            target/release/notepadpro samples/deploy/prod/Api/web.config | tee probe.txt
+          grep -q '^ready_ms=' probe.txt
+
+      - name: Package
+        run: ditto -c -k --keepParent target/release/Sightframe.app Sightframe-macos.zip
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Sightframe-macos
+          path: Sightframe-macos.zip
+          retention-days: 14
