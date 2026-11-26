@@ -1,0 +1,10 @@
+{
+  "runtimeTarget": { "name": ".NETCoreApp,Version=v8.0" },
+  "libraries": {
+    "Contoso.Api/1.0.0": { "type": "project" },
+    "Microsoft.Data.SqlClient/5.2.0": { "type": "package" },
+    "NLog/5.3.2": { "type": "package" },
+    "NLog.Database/5.3.2": { "type": "package" },
+    "NLog.Web.AspNetCore/5.3.11": { "type": "package" }
+  }
+}

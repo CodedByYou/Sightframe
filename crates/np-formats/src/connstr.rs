@@ -94,6 +94,9 @@ enum St {
 /// Parse `s` the way .NET's `DbConnectionOptions.GetKeyValuePair` does
 /// (non-ODBC rules).
 pub fn parse(s: &str) -> ConnStr {
+    if is_redis(s) {
+        return parse_redis(s);
+    }
     let mut out = ConnStr::default();
     let mut pos = 0;
     while pos < s.len() {
@@ -117,6 +120,56 @@ pub fn parse(s: &str) -> ConnStr {
         }
     }
     out
+}
+
+/// StackExchange.Redis style: endpoints first (`host:6379`), then
+/// comma-separated options (`password=…,ssl=True`), no `;`.
+pub fn is_redis(s: &str) -> bool {
+    let first = s.split(',').next().unwrap_or("");
+    !s.contains(';') && s.contains(',') && !first.contains('=') && !first.trim().is_empty()
+}
+
+/// A Redis-style string: each endpoint is an "Endpoint" row, each option a
+/// `key=value` row; ranges are into `s`, as for the other kind.
+fn parse_redis(s: &str) -> ConnStr {
+    let mut parts = Vec::new();
+    let mut at = 0;
+    for seg in s.split(',') {
+        let start = at;
+        at += seg.len() + 1;
+        let t = seg.trim();
+        if t.is_empty() {
+            continue;
+        }
+        let s0 = start + (seg.len() - seg.trim_start().len());
+        let range = s0..s0 + t.len();
+        match t.find('=') {
+            Some(i) => {
+                let (k, rest) = (&t[..i], &t[i + 1..]);
+                let v = rest.trim();
+                let v0 = s0 + i + 1 + (rest.len() - rest.trim_start().len());
+                parts.push(Part {
+                    key: k.trim().to_string(),
+                    value: v.to_string(),
+                    empty: v.is_empty(),
+                    quoted: false,
+                    range,
+                    key_range: s0..s0 + k.trim_end().len(),
+                    value_range: v0..v0 + v.len(),
+                });
+            }
+            None => parts.push(Part {
+                key: "Endpoint".into(),
+                value: t.to_string(),
+                empty: false,
+                quoted: false,
+                range: range.clone(),
+                key_range: s0..s0,
+                value_range: range,
+            }),
+        }
+    }
+    ConnStr { parts, errors: Vec::new() }
 }
 
 /// Where to go on after an error at `i`: past the next `;`.
@@ -515,20 +568,18 @@ pub fn build(parts: &[(String, String)]) -> String {
 /// stays byte for byte.
 pub fn set_value(s: &str, index: usize, value: &str) -> Option<String> {
     let p = parse(s).parts.into_iter().nth(index)?;
-    Some(format!(
-        "{}{}{}",
-        &s[..p.value_range.start],
-        requote(&s[p.value_range.clone()], value),
-        &s[p.value_range.end..]
-    ))
+    // Redis options are never quoted.
+    let v = if is_redis(s) { value.to_string() } else { requote(&s[p.value_range.clone()], value) };
+    Some(format!("{}{}{}", &s[..p.value_range.start], v, &s[p.value_range.end..]))
 }
 
 /// `s` without part `index` (and one `;` next to it).
 pub fn remove(s: &str, index: usize) -> Option<String> {
     let p = parse(s).parts.into_iter().nth(index)?;
+    let sep = if is_redis(s) { ',' } else { ';' };
     let after = &s[p.range.end..];
     let ws = after.len() - after.trim_start().len();
-    if after[ws..].starts_with(';') {
+    if after[ws..].starts_with(sep) {
         // Take the `;` and the spaces after it.
         let rest = &after[ws + 1..];
         let ws2 = rest.len() - rest.trim_start().len();
@@ -537,7 +588,7 @@ pub fn remove(s: &str, index: usize) -> Option<String> {
     }
     // Last part without a trailing `;`: take the `;` before it.
     let before = &s[..p.range.start];
-    let cut = before.trim_end().strip_suffix(';').map_or(p.range.start, |b| {
+    let cut = before.trim_end().strip_suffix(sep).map_or(p.range.start, |b| {
         b.trim_end().len()
     });
     Some(format!("{}{}", &s[..cut], &s[p.range.end..]))
@@ -545,6 +596,10 @@ pub fn remove(s: &str, index: usize) -> Option<String> {
 
 /// `s` with `key=value` added at the end (keeping a trailing `;` style).
 pub fn append(s: &str, key: &str, value: &str) -> String {
+    if is_redis(s) {
+        let body = s.trim_end();
+        return format!("{},{key}={value}{}", body.trim_end_matches(','), &s[body.len()..]);
+    }
     let item = format!("{}={}", quote_key(key), quote_value(value));
     let body = s.trim_end();
     let tail = &s[body.len()..];
@@ -712,6 +767,10 @@ pub fn kind(c: &ConnStr) -> Kind {
 /// the library).
 pub fn is_secret_key(key: &str) -> bool {
     let k = norm(key);
+    // `SharedAccessKeyName`, `TokenName`: names of a key, not the key.
+    if k.ends_with("name") {
+        return false;
+    }
     k == "pwd"
         || k.contains("password")
         || k.contains("accountkey")
@@ -773,6 +832,19 @@ pub fn strip_secrets(s: &str) -> Option<String> {
 }
 
 fn replace_secrets(s: &str, with: &str) -> Option<String> {
+    // StackExchange.Redis: `host:6379,password=…,ssl=True` (a host first,
+    // then comma-separated options).
+    if is_redis(s) {
+        return Some(
+            s.split(',')
+                .map(|seg| match seg.split_once('=') {
+                    Some((k, v)) if is_secret_key(k.trim()) && !v.trim().is_empty() => format!("{k}={with}"),
+                    _ => seg.to_string(),
+                })
+                .collect::<Vec<_>>()
+                .join(","),
+        );
+    }
     let c = parse(s);
     if !c.errors.is_empty() || c.parts.is_empty() {
         return None;

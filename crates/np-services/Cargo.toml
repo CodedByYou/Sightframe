@@ -1,0 +1,17 @@
+[package]
+name = "np-services"
+description = "Windows services: read, create with least privilege, configure, diagnose. UI-free."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+np-iis = { workspace = true }
+np-formats = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+sha2 = { workspace = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }

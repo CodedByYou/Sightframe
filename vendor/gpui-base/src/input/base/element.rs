@@ -2839,6 +2839,7 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> TextElement<M, R> {
         runs: &[TextRun],
         bg_segments: &[(Range<usize>, Hsla)],
         whitespace_indicators: Option<WhitespaceIndicators>,
+        fade: Option<&(Range<usize>, f32)>,
         window: &mut Window,
     ) -> Vec<LineLayout> {
         let is_single_line = state.is_single_line();
@@ -2941,6 +2942,17 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> TextElement<M, R> {
                     )
                 };
 
+                // NotePad Pro patch: the typed letter fades in.
+                let line_runs = match fade.and_then(|f| {
+                    crate::input::typing_glow::fade_runs(
+                        last_layout.visible_line_byte_offsets[vi] + range.start,
+                        &line_runs,
+                        f,
+                    )
+                }) {
+                    Some(faded) => faded,
+                    None => line_runs,
+                };
                 let sub_line: SharedString = line_text[range.clone()].to_string().into();
                 let line_runs =
                     align_runs_to_char_boundaries(&sub_line, &line_runs).unwrap_or(line_runs);
@@ -3403,6 +3415,16 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> Element for TextElement<M, R
             } else if state.overscroll.step(cx.background_executor().now()) {
                 window.request_animation_frame();
             }
+            // NotePad Pro patch: frames only while a typing glow fades.
+            if let Some(typed) = state.typed {
+                let now = cx.background_executor().now();
+                if typed.alive(now) && state.cursor() == typed.cursor
+                {
+                    window.request_animation_frame();
+                } else {
+                    state.typed = None;
+                }
+            }
             state.overscroll.offset()
         });
 
@@ -3627,6 +3649,8 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> Element for TextElement<M, R
             &runs,
             &document_colors,
             whitespace_indicators,
+            crate::input::typing_glow::letter_fade(state.typed, cx.background_executor().now())
+                .as_ref(),
             window,
         );
         // A text area starts each paragraph at the edge it reads from, the way
@@ -4168,6 +4192,14 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> Element for TextElement<M, R
             bounds: editor_text_bounds(window.content_mask().bounds, gutter_bounds),
         });
 
+        // NotePad Pro patch: the typing glow, if one is fading.
+        let glow = self
+            .state
+            .read(cx)
+            .typing_glow(cx.background_executor().now());
+        let glow_tab_size = self.state.read(cx).mode.tab_size().tab_size;
+        let glow_dark = window.text_style().color.l > 0.5;
+
         let cursor_row_y = window.with_content_mask(text_mask, |window| {
             // Paint glyph backgrounds
             //
@@ -4268,6 +4300,54 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> Element for TextElement<M, R
                     line_y,
                 );
 
+                // NotePad Pro patch: the typing glow lights the caret's row.
+                if let Some(glow) = glow.as_ref().filter(|_| Some(row) == prepaint.current_row)
+                    && let Some(caret) = prepaint.cursor_infos.first().map(|c| c.bounds)
+                    && !line.wrapped_lines.is_empty()
+                {
+                    let ix = (((caret.origin.y - line_y) / line_height).floor().max(0.) as usize)
+                        .min(line.wrapped_lines.len() - 1);
+                    let content_width = prepaint.last_layout.content_width;
+                    let row_line = &line.wrapped_lines[ix];
+                    let row_origin = p + point(line.row_x(ix, content_width), line_height * ix as f32);
+                    let text = row_line.text.clone();
+                    let style = window.text_style();
+                    let font = style.font();
+                    let font_size = style.font_size.to_pixels(window.rem_size());
+                    let tab = crate::input::tab_stops::tab_stop_width(
+                        window.text_system(),
+                        &font,
+                        font_size,
+                        glow_tab_size,
+                    );
+                    let mut shape = |color: Hsla, window: &mut Window| {
+                        let run = gpui::TextRun {
+                            len: text.len(),
+                            font: font.clone(),
+                            color,
+                            background_color: None,
+                            underline: None,
+                            strikethrough: None,
+                        };
+                        let mut l = window
+                            .text_system()
+                            .shape_line(text.clone(), font_size, &[run], None);
+                        crate::input::tab_stops::expand_tabs(&mut l, tab);
+                        l
+                    };
+                    crate::input::typing_glow::paint_row(
+                        glow,
+                        row_origin,
+                        row_line.width,
+                        line_height,
+                        caret.origin.x,
+                        glow_dark,
+                        &mut shape,
+                        window,
+                        cx,
+                    );
+                }
+
                 // Paint the actual line
                 line.paint(
                     p,
@@ -4323,11 +4403,55 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> Element for TextElement<M, R
                 placeholder.paint(window, cx);
             }
 
+            if let Some(glow) = &glow {
+                let style = window.text_style();
+                let font_size = style.font_size.to_pixels(window.rem_size());
+                crate::input::typing_glow::paint_letter(
+                    glow,
+                    style.font(),
+                    font_size,
+                    line_height,
+                    glow_dark,
+                    window,
+                    cx,
+                );
+            }
+
             // Paint blinking cursors (shared blink state for all carets)
+            let carets = prepaint.cursor_infos_with_scroll();
+            // NotePad Pro patch: with the typing glow on, one caret glides.
+            let glide = crate::input::typing_glow::enabled(cx) && carets.len() == 1;
+            if !glide || !focused {
+                self.state.update(cx, |s, _| s.caret_glide.reset());
+            }
             if focused && show_cursor {
-                for cursor_info in prepaint.cursor_infos_with_scroll() {
+                for cursor_info in carets {
+                    let mut caret = cursor_info.bounds;
+                    if glide {
+                        // In the text's own coordinates, so scrolling
+                        // carries the caret with the text, not behind it.
+                        let now = cx.background_executor().now();
+                        let (at, moving) = self.state.update(cx, |s, _| {
+                            let scroll = s.scroll_handle.offset();
+                            let (at, moving) =
+                                s.caret_glide.place(caret.origin - scroll, line_height, now);
+                            (at + scroll, moving)
+                        });
+                        caret.origin = at;
+                        if moving {
+                            window.request_animation_frame();
+                        }
+                    }
+                    if glide {
+                        crate::input::typing_glow::paint_caret(
+                            caret,
+                            editor_style.caret,
+                            glow.as_ref().map_or(0., |g| g.energy),
+                            window,
+                        );
+                    }
                     window.paint_quad(fill(
-                        snap_caret_to_device_pixels(cursor_info.bounds, window.scale_factor()),
+                        snap_caret_to_device_pixels(caret, window.scale_factor()),
                         editor_style.caret,
                     ));
                 }

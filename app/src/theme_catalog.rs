@@ -78,7 +78,7 @@ enum Filter {
 pub struct ThemeCatalog {
     ws: WeakEntity<Workspace>,
     previews: Vec<Preview>,
-    /// The theme chosen (`None`: NotePad Pro, following the system).
+    /// The theme chosen (`None`: Sightframe, following the system).
     current: Option<String>,
     filter: Filter,
 }
@@ -96,7 +96,7 @@ impl ThemeCatalog {
     }
 }
 
-/// The picture on a card: a tiny NotePad Pro window in the theme's colours.
+/// The picture on a card: a tiny Sightframe window in the theme's colours.
 fn mini_window(p: &Preview) -> Div {
     let [key, string, number, boolean, punct] = p.syntax;
     let mono = |t: &'static str, c: Hsla| div().text_color(c).child(t);
@@ -250,7 +250,7 @@ impl Render for ThemeCatalog {
                 .on_click(cx.listener(move |this, _, _, cx| this.choose(choice.clone(), cx)))
         };
 
-        // NotePad Pro following the system: its light and dark side by side.
+        // Sightframe following the system: its light and dark side by side.
         let system = {
             let own = |n: &str| self.previews.iter().find(|p| p.name.as_ref() == n).cloned();
             match (own(crate::theme::DEFAULT_LIGHT), own(crate::theme::DEFAULT_DARK)) {
@@ -273,7 +273,7 @@ impl Render for ThemeCatalog {
             grid = grid.child(card(
                 "theme-system".into(),
                 picture,
-                "Match system (NotePad Pro)".into(),
+                "Match system (Sightframe)".into(),
                 "Auto",
                 self.current.is_none(),
                 None,

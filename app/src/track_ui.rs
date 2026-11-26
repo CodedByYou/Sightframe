@@ -165,10 +165,14 @@ impl Workspace {
                     view.scanning = false;
                     if view.tracker.root() == root {
                         view.tracker.set_cache(cache);
-                        view.changes = view.tracker.status_of(&map);
+                        let changes = view.tracker.status_of(&map);
+                        // Redraw only for news (this runs every 1.5 s).
+                        if changes != view.changes {
+                            view.changes = changes;
+                            cx.notify();
+                        }
                     }
                 }
-                cx.notify();
             });
         })
         .detach();
@@ -510,7 +514,7 @@ impl Workspace {
         let answer = window.prompt(
             PromptLevel::Warning,
             &format!("Stop tracking {folder}?"),
-            Some("Its checkpoints are deleted from NotePad Pro's data folder. The folder's own files are not touched."),
+            Some("Its checkpoints are deleted from Sightframe's data folder. The folder's own files are not touched."),
             &["Stop tracking", "Cancel"],
             cx,
         );

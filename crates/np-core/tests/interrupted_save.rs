@@ -98,6 +98,8 @@ fn readers_never_see_a_partial_file() {
     }
     stop.store(true, std::sync::atomic::Ordering::Relaxed);
     let reads = reader.join().unwrap();
-    eprintln!("{saves} saves, {reads} whole reads");
+    // A save written in place (no rename) is the only way a reader can see
+    // part of a file: report it, so a failure says why.
+    eprintln!("{saves} saves, {reads} whole reads, {} written in place", np_core::in_place_saves());
     assert!(reads > 10 && saves > 10);
 }

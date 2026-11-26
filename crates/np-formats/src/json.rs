@@ -41,6 +41,15 @@ pub struct SyntaxError {
     pub message: String,
 }
 
+/// A bad token as an error message quotes it: its start only when long, so a
+/// key or password pasted without quotes is not repeated in a notice.
+pub(crate) fn token_shown(raw: &str) -> String {
+    if raw.chars().count() <= 16 {
+        return raw.to_string();
+    }
+    format!("{}\u{2026}", raw.chars().take(6).collect::<String>())
+}
+
 fn lex(src: &str) -> Result<Vec<Token>, SyntaxError> {
     let b = src.as_bytes();
     let mut out = Vec::new();
@@ -141,7 +150,7 @@ fn lex(src: &str) -> Result<Vec<Token>, SyntaxError> {
                 if !valid {
                     return Err(SyntaxError {
                         offset: start,
-                        message: format!("Unexpected `{raw}` (strings need double quotes)"),
+                        message: format!("Unexpected `{}` (strings need double quotes)", token_shown(raw)),
                     });
                 }
                 out.push(Token {
@@ -822,6 +831,66 @@ pub fn section_span(src: &str, path: &str) -> Option<Range<usize>> {
     find(&node, path).map(Node::span)
 }
 
+/// Byte range of the block at `path`: from its key (`"Logging": {…}`) to the
+/// end of its value. The root (`""`) is the whole value.
+pub fn block_span(src: &str, path: &str) -> Option<Range<usize>> {
+    let (root, _) = parse(src).ok()?;
+    let segs: Vec<&str> = path.split(':').filter(|s| !s.is_empty()).collect();
+    let mut cur = &root;
+    let mut start = root.span().start;
+    for seg in segs {
+        cur = match cur {
+            Node::Object { members, .. } => {
+                let m = members.iter().rev().find(|m| m.key.eq_ignore_ascii_case(seg))?;
+                start = m.key_span.start;
+                &m.value
+            }
+            Node::Array { items, .. } => {
+                let item = items.get(seg.parse::<usize>().ok()?)?;
+                start = item.span().start;
+                item
+            }
+            Node::Scalar { .. } => return None,
+        };
+    }
+    Some(start..cur.span().end)
+}
+
+/// The innermost object or array holding all of `range` (a selection, or a
+/// caret when empty), as a section path (`Logging:LogLevel`, `""` for the
+/// root) and its block range as in [`block_span`].
+pub fn block_at(src: &str, range: Range<usize>) -> Option<(String, Range<usize>)> {
+    let (root, _) = parse(src).ok()?;
+    fn visit(n: &Node, path: String, block: Range<usize>, range: &Range<usize>, best: &mut Option<(String, Range<usize>)>) {
+        if !matches!(n, Node::Object { .. } | Node::Array { .. }) {
+            return;
+        }
+        if !(block.start <= range.start && range.end <= block.end && range.start < block.end) {
+            return;
+        }
+        let join = |seg: &str| if path.is_empty() { seg.to_string() } else { format!("{path}:{seg}") };
+        let children: Vec<(String, Range<usize>, &Node)> = match n {
+            Node::Object { members, .. } => members
+                .iter()
+                .map(|m| (join(&m.key), m.key_span.start..m.value.span().end, &m.value))
+                .collect(),
+            Node::Array { items, .. } => items
+                .iter()
+                .enumerate()
+                .map(|(i, v)| (join(&i.to_string()), v.span(), v))
+                .collect(),
+            Node::Scalar { .. } => Vec::new(),
+        };
+        *best = Some((path.clone(), block));
+        for (p, b, c) in children {
+            visit(c, p, b, range, best);
+        }
+    }
+    let mut best = None;
+    visit(&root, String::new(), root.span(), &range, &mut best);
+    best
+}
+
 /// Top-level keys, in file order.
 pub fn sections(src: &str) -> Vec<String> {
     match parse(src) {
@@ -928,6 +997,36 @@ fn quote(s: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn long_bad_tokens_are_not_repeated() {
+        let key = "A093D3D0ACC7180EA64534E36B61DFC7119C525F";
+        let e = super::check(&format!("{{\"k\": {key}}}"));
+        let msg = format!("{:?}", e);
+        assert!(!msg.contains(key), "{msg}");
+        assert_eq!(super::token_shown("maybe"), "maybe");
+    }
+
+
+    #[test]
+    fn block_at_finds_the_section_around_a_selection() {
+        let src = "{\n  \"Logging\": {\n    \"LogLevel\": { \"Default\": \"Info\" }\n  },\n  \"Hosts\": [ { \"a\": 1 } ]\n}";
+        let at = |needle: &str| src.find(needle).unwrap();
+        // A caret inside LogLevel's object.
+        let (path, r) = super::block_at(src, at("Default")..at("Default")).unwrap();
+        assert_eq!(path, "Logging:LogLevel");
+        assert_eq!(&src[r], "\"LogLevel\": { \"Default\": \"Info\" }");
+        // A selection that spans LogLevel and the closing brace: Logging.
+        let (path, r) = super::block_at(src, at("\"LogLevel")..at("},") + 1).unwrap();
+        assert_eq!(path, "Logging");
+        assert!(src[r].starts_with("\"Logging\": {"));
+        // Array items are numbered.
+        assert_eq!(super::block_at(src, at("\"a\"")..at("\"a\"")).unwrap().0, "Hosts:0");
+        // Outside every section: the root.
+        assert_eq!(super::block_at(src, 0..0).unwrap().0, "");
+        // block_span finds the same block by path, ignoring case.
+        assert_eq!(super::block_span(src, "logging:loglevel"), Some(super::block_at(src, at("Default")..at("Default")).unwrap().1));
+        assert_eq!(super::block_span(src, "Nope"), None);
+    }
     use super::*;
 
     const APPSETTINGS: &str = r#"{

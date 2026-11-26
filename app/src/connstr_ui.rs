@@ -102,7 +102,50 @@ pub struct ConnEditor {
     mask: bool,
     note: Option<(bool, String)>,
     library: Vec<Saved>,
+    /// The reachability test: not run (`None`), running (`Some(None)`), done.
+    test: Option<Option<Vec<Reached>>>,
     _subs: Vec<Subscription>,
+}
+
+/// One result of *Test connection* (a few per test: size does not matter).
+#[derive(Clone, Debug)]
+#[allow(clippy::large_enum_variant)]
+enum Reached {
+    /// Nothing to reach over the network, and why (local, a DSN, …).
+    Note(String),
+    Endpoint {
+        ep: np_formats::endpoints::Endpoint,
+        check: np_services::net::Check,
+        tls: Option<np_services::net::Tls>,
+    },
+}
+
+/// Where the string connects, checked from this machine: names resolved,
+/// ports tried (a few seconds at most each, all at once), certificates of
+/// TLS ports looked at. Never logs in: no password is sent anywhere.
+fn reach_test(text: &str) -> Vec<Reached> {
+    use np_formats::endpoints::{Reach, reach};
+    match reach(text) {
+        Reach::Local(why) => vec![Reached::Note(format!("{why}: nothing to reach over the network."))],
+        Reach::Unknown(why) => vec![Reached::Note(why)],
+        Reach::Network(eps) => std::thread::scope(|scope| {
+            let handles: Vec<_> = eps
+                .into_iter()
+                .map(|ep| {
+                    scope.spawn(move || {
+                        let check = np_services::net::check(&ep.host, ep.port, std::time::Duration::from_secs(4));
+                        let open = check.tcp.as_ref().is_some_and(|t| t.is_open());
+                        let tls = match (ep.tls && open, ep.port) {
+                            (true, Some(port)) => np_services::net::tls(&ep.host, port),
+                            _ => None,
+                        };
+                        Reached::Endpoint { ep, check, tls }
+                    })
+                })
+                .collect();
+            handles.into_iter().filter_map(|h| h.join().ok()).collect()
+        }),
+    }
 }
 
 /// The connection's name from its key path: `ConnectionStrings:Main`,
@@ -179,6 +222,7 @@ impl ConnEditor {
             mask,
             note: None,
             library: load_library(),
+            test: None,
             _subs: subs,
         };
         this.rebuild(window, cx);
@@ -393,12 +437,118 @@ impl ConnEditor {
     }
 }
 
+impl ConnEditor {
+    fn run_test(&mut self, cx: &mut Context<Self>) {
+        self.test = Some(None);
+        let text = self.text.clone();
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let results = cx.background_spawn(async move { reach_test(&text) }).await;
+            let _ = this.update(cx, |this, cx| {
+                this.test = Some(Some(results));
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// The results of *Test connection*.
+    fn test_section(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        use np_services::net::{Level, Tcp};
+        let theme = cx.theme().clone();
+        let results = self.test.as_ref()?;
+        let line = |color: Hsla, icon: IconName, text: String| {
+            h_flex()
+                .gap_1p5()
+                .items_start()
+                .text_xs()
+                .child(div().pt(px(2.)).child(Icon::new(icon).xsmall().text_color(color)))
+                .child(div().min_w_0().child(text))
+        };
+        let ok = |good: bool| if good { (theme.success, IconName::CircleCheck) } else { (theme.danger, IconName::CircleX) };
+        let mut list = v_flex().gap_2();
+        match results {
+            None => list = list.child(div().text_xs().text_color(theme.muted_foreground).child("Testing\u{2026}")),
+            Some(results) => {
+                for r in results {
+                    match r {
+                        Reached::Note(n) => list = list.child(div().text_xs().text_color(theme.muted_foreground).child(n.clone())),
+                        Reached::Endpoint { ep, check, tls } => {
+                            let mut block = v_flex().gap_0p5().child(
+                                div()
+                                    .text_xs()
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .child(match ep.port {
+                                        Some(p) => format!("{}:{p} \u{b7} {}", ep.host, ep.what),
+                                        None => format!("{} \u{b7} {}", ep.host, ep.what),
+                                    }),
+                            );
+                            block = match &check.addresses {
+                                Ok(ips) => {
+                                    let (c, i) = ok(true);
+                                    let shown: Vec<String> = ips.iter().take(4).map(|a| a.to_string()).collect();
+                                    block.child(line(c, i, format!("Resolves to {}", shown.join(", "))))
+                                }
+                                Err(e) => {
+                                    let (c, i) = ok(false);
+                                    block.child(line(c, i, format!("{} {e}: check the name, and this server's DNS (or hosts file)", ep.host)))
+                                }
+                            };
+                            if let (Some(t), Some(port)) = (&check.tcp, ep.port) {
+                                let (c, i) = match t {
+                                    Tcp::Open { .. } => ok(true),
+                                    Tcp::TimedOut { .. } => (theme.warning, IconName::TriangleAlert),
+                                    _ => ok(false),
+                                };
+                                block = block.child(line(c, i, t.describe(port)));
+                            }
+                            if let Some(n) = &ep.note {
+                                block = block.child(div().text_xs().text_color(theme.muted_foreground).child(n.clone()));
+                            }
+                            match tls {
+                                Some(t) => {
+                                    for (level, text) in np_services::net::explain(t, &ep.host) {
+                                        let (c, i) = match level {
+                                            Level::Ok => ok(true),
+                                            Level::Warning => (theme.warning, IconName::TriangleAlert),
+                                            Level::Error => ok(false),
+                                        };
+                                        block = block.child(line(c, i, text));
+                                    }
+                                }
+                                None if ep.tls && check.tcp.as_ref().is_some_and(|t| t.is_open()) && !cfg!(windows) => {
+                                    block = block.child(div().text_xs().text_color(theme.muted_foreground).child(
+                                        "The certificate check runs on Windows: it uses .NET, as the apps do.",
+                                    ));
+                                }
+                                None => {}
+                            }
+                            list = list.child(block);
+                        }
+                    }
+                }
+            }
+        }
+        Some(
+            v_flex()
+                .gap_1()
+                .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).child("From this machine"))
+                .child(div().text_xs().text_color(theme.muted_foreground).child(
+                    "Names resolved and ports tried from here (no ping: it is often blocked), TLS certificates checked as .NET would. Nothing logs in: no password is sent.",
+                ))
+                .child(list)
+                .into_any_element(),
+        )
+    }
+}
+
 impl Render for ConnEditor {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme().clone();
         let fields = self.fields();
         let parsed = connstr::parse(&fields);
         let kind = connstr::kind(&connstr::parse(&self.text));
+        let test_section = self.test_section(cx);
         let findings = connstr::lint(&fields);
         let stray = connstr::join_stray(&fields).map(|(_, k)| k);
         let is_new = matches!(self.target, Target::New { .. });
@@ -650,6 +800,15 @@ impl Render for ConnEditor {
                             .child(kind.label()),
                     )
                     .child(div().flex_1())
+                    .child(
+                        Button::new("cs-test")
+                            .icon(IconName::Globe)
+                            .label("Test connection")
+                            .small()
+                            .tooltip("Does the name resolve, is the port open, is the certificate accepted: from this machine, without logging in")
+                            .disabled(matches!(self.test, Some(None)))
+                            .on_click(cx.listener(|this, _, _, cx| this.run_test(cx))),
+                    )
                     .child(saved_menu)
                     .child(copy_menu),
             )
@@ -690,6 +849,7 @@ impl Render for ConnEditor {
             .child(chips)
             .when(!findings.is_empty() || stray.is_some(), |el| el.child(problems))
             .child(preview)
+            .children(test_section)
             .when_some(self.note.clone(), |el, (error, text)| {
                 el.child(
                     div()
@@ -765,6 +925,10 @@ pub(crate) fn probe_drive(window: &mut Window, cx: &mut App) -> Option<String> {
     }
     if std::env::var_os("NOTEPADPRO_PROBE_CONNSTR_FIX").is_some() {
         editor.update(cx, |e, cx| e.fix_stray(window, cx));
+    }
+    // _TEST=1: press Test connection.
+    if std::env::var_os("NOTEPADPRO_PROBE_CONNSTR_TEST").is_some() {
+        editor.update(cx, |e, cx| e.run_test(cx));
     }
     let text = editor.read(cx).text.clone();
     if std::env::var_os("NOTEPADPRO_PROBE_CONNSTR_APPLY").is_some() {

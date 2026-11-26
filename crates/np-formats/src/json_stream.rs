@@ -279,7 +279,7 @@ impl<'a, I: Iterator<Item = &'a str>> Lexer<'a, I> {
                     if !valid {
                         return Err(SyntaxError {
                             at: start,
-                            message: format!("Unexpected `{text}` (strings need double quotes)"),
+                            message: format!("Unexpected `{}` (strings need double quotes)", crate::json::token_shown(&text)),
                             lexical: true,
                         });
                     }

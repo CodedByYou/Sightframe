@@ -166,12 +166,20 @@ impl FoldMap {
         candidates.dedup_by_key(|r| r.start_line);
         self.candidates = candidates;
 
-        // Remove any folded ranges that are no longer in candidates
-        self.folded.retain(|fold| {
-            self.candidates
-                .iter()
-                .any(|c| c.start_line == fold.start_line)
+        // Remove any folded ranges that are no longer in candidates.
+        // NotePad Pro patch: a kept fold takes the candidate's end, which
+        // may have moved, and the projection is rebuilt.
+        let candidates = &self.candidates;
+        self.folded.retain_mut(|fold| {
+            match candidates.binary_search_by_key(&fold.start_line, |c| c.start_line) {
+                Ok(i) => {
+                    fold.end_line = candidates[i].end_line;
+                    true
+                }
+                Err(_) => false,
+            }
         });
+        self.needs_rebuild = true;
     }
 
     /// Merge new candidates extracted from an edited region into existing candidates.
@@ -185,9 +193,13 @@ impl FoldMap {
         new_candidates: Vec<FoldRange>,
     ) {
         // Remove old candidates within the edit range (already done by adjust_folds_for_edit)
-        // But do it again in case adjust wasn't called or range differs
-        self.candidates
-            .retain(|c| c.start_line < edit_start_line || c.start_line > edit_end_line);
+        // But do it again in case adjust wasn't called or range differs.
+        // NotePad Pro patch: a new candidate also replaces an old one with
+        // the same start (one around the edit, which is now kept).
+        self.candidates.retain(|c| {
+            (c.start_line < edit_start_line || c.start_line > edit_end_line)
+                && !new_candidates.iter().any(|n| n.start_line == c.start_line)
+        });
 
         // Add new candidates
         self.candidates.extend(new_candidates);
@@ -250,8 +262,10 @@ impl FoldMap {
 
     /// Adjust folds and candidates after a text edit.
     ///
-    /// - Folds/candidates overlapping the edited line range are removed
     /// - Folds/candidates after the edit are shifted by line_delta
+    /// - Folds/candidates around the edit stretch with it
+    /// - Candidates starting or ending on a single edited line are kept;
+    ///   other folds/candidates overlapping the edited lines are removed
     ///
     /// This avoids expensive full tree traversal on every keystroke.
     pub(super) fn adjust_folds_for_edit(
@@ -260,37 +274,42 @@ impl FoldMap {
         edit_end_line: usize,
         line_delta: isize,
     ) {
-        // Adjust folded ranges
-        if !self.folded.is_empty() {
-            self.folded.retain(|fold| {
-                !(fold.start_line <= edit_end_line && fold.end_line >= edit_start_line)
-            });
-
-            if line_delta != 0 {
-                for fold in &mut self.folded {
-                    if fold.start_line > edit_end_line {
-                        fold.start_line = (fold.start_line as isize + line_delta).max(0) as usize;
-                        fold.end_line = (fold.end_line as isize + line_delta).max(0) as usize;
-                    }
-                }
+        // NotePad Pro patch: an edit inside a range used to drop it and
+        // every range around it (up to the document's root object), so the
+        // fold arrows went away while typing. Now a range around the edit
+        // stretches with it. An edit within one line (typing, Enter) keeps
+        // the ranges that start or end on that line too: they keep their
+        // start and their end moves with the lines added. Only an edit over
+        // several lines drops the ranges that start or end inside it; the
+        // highlighter (or the application) supplies them again. Folded
+        // ranges keep the old rule (an edit they touch unfolds them, so an
+        // undo or a replace in hidden lines shows its result), except typing
+        // on a fold's first or last line that adds no line.
+        let one_line = edit_start_line == edit_end_line;
+        let shift = |line: usize| (line as isize + line_delta).max(0) as usize;
+        let typing_on_a_shown_line = |r: &FoldRange| {
+            one_line
+                && line_delta == 0
+                && (edit_start_line == r.start_line || edit_start_line == r.end_line)
+        };
+        let adjust = |r: &mut FoldRange, folded: bool| -> bool {
+            if r.end_line < edit_start_line {
+                true
+            } else if r.start_line > edit_end_line {
+                r.start_line = shift(r.start_line);
+                r.end_line = shift(r.end_line);
+                true
+            } else if folded {
+                typing_on_a_shown_line(r)
+            } else if one_line || (r.start_line < edit_start_line && r.end_line > edit_end_line) {
+                r.end_line = shift(r.end_line).max(r.start_line);
+                true
+            } else {
+                false
             }
-        }
-
-        // Adjust candidates the same way
-        if !self.candidates.is_empty() {
-            self.candidates
-                .retain(|c| !(c.start_line <= edit_end_line && c.end_line >= edit_start_line));
-
-            if line_delta != 0 {
-                for c in &mut self.candidates {
-                    if c.start_line > edit_end_line {
-                        c.start_line = (c.start_line as isize + line_delta).max(0) as usize;
-                        c.end_line = (c.end_line as isize + line_delta).max(0) as usize;
-                    }
-                }
-            }
-        }
-
+        };
+        self.folded.retain_mut(|r| adjust(r, true));
+        self.candidates.retain_mut(|r| adjust(r, false));
         self.needs_rebuild = true;
     }
 
@@ -442,5 +461,86 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn edits_keep_the_ranges_around_them() {
+        let ranges = |m: &FoldMap| -> Vec<(usize, usize)> {
+            m.candidates.iter().map(|r| (r.start_line, r.end_line)).collect()
+        };
+        let fresh = || {
+            let mut m = FoldMap::new();
+            m.set_candidates(vec![
+                FoldRange::new(0, 20),
+                FoldRange::new(2, 8),
+                FoldRange::new(4, 6),
+                FoldRange::new(10, 12),
+            ]);
+            m
+        };
+        // Typing within line 5: nothing moves, nothing is dropped.
+        let mut m = fresh();
+        m.adjust_folds_for_edit(5, 5, 0);
+        assert_eq!(ranges(&m), [(0, 20), (2, 8), (4, 6), (10, 12)]);
+        // Enter on line 5: the enclosing ranges stretch, later ones move.
+        let mut m = fresh();
+        m.adjust_folds_for_edit(5, 5, 1);
+        assert_eq!(ranges(&m), [(0, 21), (2, 9), (4, 7), (11, 13)]);
+        // Enter on line 4, where a range starts: it keeps its start.
+        let mut m = fresh();
+        m.adjust_folds_for_edit(4, 4, 1);
+        assert_eq!(ranges(&m), [(0, 21), (2, 9), (4, 7), (11, 13)]);
+        // Joining lines 4 and 5: the range starting on line 4 goes.
+        let mut m = fresh();
+        m.adjust_folds_for_edit(4, 5, -1);
+        assert_eq!(ranges(&m), [(0, 19), (2, 7), (9, 11)]);
+    }
+
+    #[test]
+    fn enter_on_a_folded_line_unfolds_it() {
+        let mut m = FoldMap::new();
+        m.set_candidates(vec![FoldRange::new(0, 20), FoldRange::new(4, 6)]);
+        m.set_folded(4, true);
+        m.adjust_folds_for_edit(4, 4, 0);
+        assert_eq!(m.folded, [FoldRange::new(4, 6)]);
+        m.adjust_folds_for_edit(4, 4, 1);
+        assert!(m.folded.is_empty());
+        assert_eq!(m.candidates, [FoldRange::new(0, 21), FoldRange::new(4, 7)]);
+    }
+
+    #[test]
+    fn an_edit_in_hidden_lines_unfolds() {
+        // Undo, Replace All or a quick fix inside a folded range shows it.
+        let mut m = FoldMap::new();
+        m.set_candidates(vec![FoldRange::new(2, 10)]);
+        m.set_folded(2, true);
+        m.adjust_folds_for_edit(5, 5, 0);
+        assert!(m.folded.is_empty());
+        m.set_folded(2, true);
+        m.adjust_folds_for_edit(5, 6, -1);
+        assert!(m.folded.is_empty());
+        assert_eq!(m.candidates, [FoldRange::new(2, 9)]);
+    }
+
+    #[test]
+    fn the_highlighters_new_range_wins() {
+        // Deleting a `}` in a block: the outer range is kept by the edit,
+        // then the highlighter's fresh one with the same start replaces it.
+        let mut m = FoldMap::new();
+        m.set_candidates(vec![FoldRange::new(0, 20)]);
+        m.adjust_folds_for_edit(5, 5, 0);
+        m.merge_candidates_for_edit(5, 5, vec![FoldRange::new(0, 10)]);
+        assert_eq!(m.candidates, [FoldRange::new(0, 10)]);
+    }
+
+    #[test]
+    fn a_kept_fold_takes_the_new_end() {
+        let mut m = FoldMap::new();
+        m.set_candidates(vec![FoldRange::new(2, 8)]);
+        m.set_folded(2, true);
+        m.set_candidates(vec![FoldRange::new(2, 9), FoldRange::new(12, 14)]);
+        assert_eq!(m.folded, [FoldRange::new(2, 9)]);
+        m.set_candidates(vec![FoldRange::new(12, 14)]);
+        assert!(m.folded.is_empty());
     }
 }

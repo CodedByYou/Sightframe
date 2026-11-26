@@ -175,7 +175,8 @@ impl InputModeKind for EditorMode {
         window: &mut Window,
         cx: &mut gpui::Context<InputBaseState<Self>>,
     ) -> bool {
-        state.accept_inline_completion(window, cx)
+        // NotePad Pro patch: the application's Tab handler goes first.
+        state.run_tab_handler(window, cx) || state.accept_inline_completion(window, cx)
     }
 
     fn has_inline_completion(state: &InputBaseState<Self>) -> bool {
@@ -233,7 +234,15 @@ impl InputModeKind for EditorMode {
         window: &mut Window,
         cx: &mut gpui::Context<InputBaseState<Self>>,
     ) -> bool {
-        state.handle_action_for_context_menu(action, window, cx)
+        // NotePad Pro patch: the completion menu (gpui-component) leaves the
+        // key propagating even when it took it, so Enter on a menu item was
+        // also typed as a newline after the inserted completion. Taken
+        // means taken.
+        let handled = state.handle_action_for_context_menu(action, window, cx);
+        if handled {
+            cx.stop_propagation();
+        }
+        handled
     }
 
     fn on_hover_definition(
@@ -297,7 +306,48 @@ impl InputModeKind for EditorMode {
     }
 }
 
+/// NotePad Pro patch: what Tab does instead of indenting, decided by the
+/// application from the text and the selection: replace `range` with `text`,
+/// then put the caret at `caret` (an offset in the text after the edit).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TabEdit {
+    pub range: std::ops::Range<usize>,
+    pub text: String,
+    pub caret: usize,
+}
+
+/// NotePad Pro patch: see [`EditorState::set_tab_handler`].
+pub type TabHandler = std::rc::Rc<dyn Fn(&crate::input::Rope, std::ops::Range<usize>) -> Option<TabEdit>>;
+
 impl EditorState {
+    /// NotePad Pro patch: let the application handle Tab first (snippets:
+    /// insert a key and jump to its value). Returning `None` leaves Tab to
+    /// the editor (accept an inline completion, or indent). Not used with
+    /// several cursors.
+    pub fn set_tab_handler(&mut self, handler: Option<TabHandler>) {
+        self.extras.tab_handler = handler;
+    }
+
+    pub(crate) fn run_tab_handler(&mut self, window: &mut Window, cx: &mut gpui::Context<Self>) -> bool {
+        let Some(handler) = self.extras.tab_handler.clone() else {
+            return false;
+        };
+        if !self.selections.is_single() {
+            return false;
+        }
+        let Some(edit) = handler(&self.text, self.selected_range()) else {
+            return false;
+        };
+        self.extras.inline_completion.item = None;
+        if !edit.text.is_empty() || !edit.range.is_empty() {
+            let range_utf16 = self.range_to_utf16(&edit.range);
+            self.replace_text_in_range_silent(Some(range_utf16), &edit.text, window, cx);
+        }
+        self.move_to(edit.caret.min(self.text.len()), None, cx);
+        cx.notify();
+        true
+    }
+
     /// The LSP providers and their cached results.
     ///
     /// This exists on the editor alone: an ordinary input or textarea has no

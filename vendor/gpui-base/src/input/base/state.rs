@@ -539,6 +539,13 @@ pub struct InputBaseState<M: InputModeKind> {
     scroll_bounce: bool,
     /// The text's stretch past an end, while it lasts.
     pub(super) overscroll: Overscroll,
+    /// NotePad Pro patch: the last keystroke, for the typing glow.
+    pub(super) typed: Option<crate::input::typing_glow::Typed>,
+    /// NotePad Pro patch: the caret's glide, with the typing glow on.
+    pub(super) caret_glide: crate::input::typing_glow::CaretGlide,
+    /// NotePad Pro patch: the application supplies the fold ranges (see
+    /// [`Self::set_external_fold_candidates`]); edits only shift them.
+    external_folds: bool,
     /// The deferred scroll offset to apply on next layout.
     pub(crate) deferred_scroll_offset: Option<Point<Pixels>>,
     /// Authoritative `f64` vertical scroll offset (`<= 0.0`) to preserve precision past `2^24` px.
@@ -587,6 +594,9 @@ pub struct InputBaseState<M: InputModeKind> {
     /// built-in popover (off when the application draws its own, read through
     /// `hovered_diagnostic()`).
     pub(super) builtin_diagnostic_popover: bool,
+    /// NotePad Pro patch: where the hovered diagnostic's squiggle is, in
+    /// window coordinates, so an application can anchor its card to it.
+    pub(super) diagnostic_anchor: Option<Bounds<Pixels>>,
 
     context_menu_handler: Option<
         Rc<dyn Fn(NativeMenu, InputContextMenuCapabilities, Point<Pixels>, &mut Window, &mut App)>,
@@ -853,6 +863,12 @@ impl<M: InputModeKind> InputBaseState<M> {
         self.diagnostic_popover.clone()
     }
 
+    /// NotePad Pro patch: the hovered diagnostic's squiggle, in window
+    /// coordinates (its first line for one that spans several).
+    pub fn hovered_diagnostic_bounds(&self) -> Option<Bounds<Pixels>> {
+        self.diagnostic_popover.as_ref().and(self.diagnostic_anchor)
+    }
+
     /// NotePad Pro patch: `false` when the application shows hovered
     /// diagnostics itself (`hovered_diagnostic`).
     pub fn builtin_diagnostic_popover(mut self, on: bool) -> Self {
@@ -1077,6 +1093,9 @@ impl<M: InputModeKind> InputBaseState<M> {
             scroll_handle: ScrollHandle::new(),
             scroll_bounce: crate::ScrollBounce::enabled_by_default(),
             overscroll: Overscroll::default(),
+            typed: None,
+            caret_glide: Default::default(),
+            external_folds: false,
             scroll_size: gpui::size(px(0.), px(0.)),
             scroll_y_f64: 0.0,
             deferred_scroll_y_f64: None,
@@ -1099,6 +1118,7 @@ impl<M: InputModeKind> InputBaseState<M> {
             scrollbar_renderer: None,
             diagnostic_popover: None,
             builtin_diagnostic_popover: true,
+            diagnostic_anchor: None,
             context_menu_handler: None,
             pending_context_menu: None,
             context_menu_offset: None,
@@ -1159,6 +1179,7 @@ impl<M: InputModeKind> InputBaseState<M> {
             }
             _ => {}
         }
+        self.external_folds = false;
         self.refresh(cx);
     }
 
@@ -1179,6 +1200,7 @@ impl<M: InputModeKind> InputBaseState<M> {
         cx: &mut Context<Self>,
     ) {
         self.mode.set_highlighter_factory(factory);
+        self.external_folds = false;
         self._pending_update = true;
         self.token_layout_cache = None;
         cx.notify();
@@ -1256,6 +1278,24 @@ impl<M: InputModeKind> InputBaseState<M> {
         renderer: Option<crate::input::EditorScrollbarRenderer>,
     ) {
         self.scrollbar_renderer = renderer;
+    }
+
+    /// NotePad Pro patch: use the application's fold ranges from now on.
+    /// Edits shift them (a range around an edit stretches with it) and the
+    /// highlighter is no longer asked, until the next [`Self::set_highlighter`]
+    /// or [`Self::set_highlighter_factory`]. For an application that works
+    /// out the ranges itself after each edit; the highlighter's own ranges
+    /// for an edited line would otherwise replace them while typing.
+    pub fn set_external_fold_candidates(
+        &mut self,
+        candidates: Vec<crate::input::FoldRange>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.mode.is_folding() {
+            self.external_folds = true;
+            self.display_map.set_fold_candidates(candidates);
+        }
+        cx.notify();
     }
 
     pub fn apply_highlighter_fold_candidates(
@@ -3027,24 +3067,76 @@ impl<M: InputModeKind> InputBaseState<M> {
             // Keep the current popover while the pointer stays on the same
             // diagnostic, so moving over a squiggle neither repaints nor
             // rebuilds the popover.
-            match self
+            let found = self
                 .mode
                 .diagnostics()
                 .and_then(|set| set.for_offset(offset))
-            {
-                Some(diagnostic) => {
-                    if self.diagnostic_popover.as_deref() != Some(diagnostic) {
-                        self.diagnostic_popover = Some(Rc::new(diagnostic.clone()));
+                .cloned();
+            // NotePad Pro patch: a pointer past the end of a line resolves to
+            // the line's last character, so a squiggle there (a trailing comma)
+            // showed while the pointer was in empty space far to the right.
+            // Only the squiggle itself counts; its place is kept for the card.
+            let found = found.and_then(|diagnostic| {
+                let anchor = self.squiggle_bounds(&diagnostic.range, window, cx);
+                let over = match anchor {
+                    Some(b) if !self.text.slice(diagnostic.range.clone()).to_string().contains('\n') => {
+                        let pad = px(3.);
+                        event.position.x >= b.left() - pad
+                            && event.position.x <= b.right() + pad
+                            && event.position.y >= b.top()
+                            && event.position.y <= b.bottom()
+                    }
+                    // Several lines (or no layout yet): the offset decides.
+                    _ => true,
+                };
+                over.then_some((diagnostic, anchor))
+            });
+            match found {
+                Some((diagnostic, anchor)) => {
+                    self.diagnostic_anchor = anchor;
+                    if self.diagnostic_popover.as_deref() != Some(&diagnostic) {
+                        self.diagnostic_popover = Some(Rc::new(diagnostic));
                         cx.notify();
                     }
                 }
                 None => {
+                    self.diagnostic_anchor = None;
                     if self.diagnostic_popover.take().is_some() {
                         cx.notify();
                     }
                 }
             }
         }
+    }
+
+    /// NotePad Pro patch: where the text at `range` (one line) is drawn, in
+    /// window coordinates; `None` when its line is not on screen (scrolled
+    /// away or folded), so the application can put something next to it.
+    pub fn range_bounds(&mut self, range: Range<usize>, window: &mut Window, cx: &mut Context<Self>) -> Option<Bounds<Pixels>> {
+        let len = self.text.len();
+        let range = range.start.min(len)..range.end.min(len);
+        let row = self.text.offset_to_point(range.start).row;
+        let visible = self.last_layout.as_ref()?.visible_buffer_lines.binary_search(&row).is_ok();
+        if !visible {
+            return None;
+        }
+        let bounds = self.last_bounds?;
+        let utf16 = self.range_to_utf16(&range);
+        self.bounds_for_range(utf16, bounds, window, cx)
+    }
+
+    /// NotePad Pro patch: where the squiggle under `range` is drawn, in
+    /// window coordinates (at least one character wide).
+    fn squiggle_bounds(&mut self, range: &Range<usize>, window: &mut Window, cx: &mut Context<Self>) -> Option<Bounds<Pixels>> {
+        let bounds = self.last_bounds?;
+        let len = self.text.len();
+        let start = range.start.min(len);
+        let mut end = range.end.min(len).max(start);
+        if end == start && end < len {
+            end = self.text.clip_offset(end + 1, Bias::Right);
+        }
+        let utf16 = self.range_to_utf16(&(start..end));
+        self.bounds_for_range(utf16, bounds, window, cx)
     }
 
     pub(super) fn on_scroll_wheel(
@@ -4501,6 +4593,37 @@ impl<M: InputModeKind> InputBaseState<M> {
         self.text.slice(range)
     }
 
+    /// NotePad Pro patch: the typing glow to draw now, if the caret is still
+    /// right after the letter that was typed and it hasn't faded yet.
+    pub(crate) fn typing_glow(
+        &self,
+        now: std::time::Instant,
+    ) -> Option<crate::input::typing_glow::Glow> {
+        let typed = self.typed?;
+        let elapsed = now.saturating_duration_since(typed.at);
+        if !typed.alive(now)
+            || self.cursor() != typed.cursor
+            || !self.active_selection().is_empty()
+            || typed.len > typed.cursor
+            || typed.cursor > self.text.len()
+        {
+            return None;
+        }
+        let range = typed.cursor - typed.len..typed.cursor;
+        let letter = self.range_to_bounds(&range)?;
+        let line_height = self.last_layout.as_ref()?.line_height;
+        // Wrapped onto the next row: nothing sensible to draw.
+        if letter.size.height > line_height * 1.5 || letter.size.width <= px(0.) {
+            return None;
+        }
+        Some(crate::input::typing_glow::Glow {
+            letter,
+            text: self.text.slice(range).to_string().into(),
+            elapsed,
+            energy: typed.energy(now),
+        })
+    }
+
     /// Return the rendered bounds for a UTF-8 byte range in the current input contents.
     ///
     /// Returns `None` when the requested range is not currently laid out or visible.
@@ -4793,7 +4916,7 @@ impl<M: InputModeKind> InputBaseState<M> {
     /// Update fold candidates from tree-sitter syntax tree (full extraction).
     /// Used only on initial load or language changes.
     fn update_fold_candidates(&mut self) {
-        if !self.mode.is_folding() {
+        if !self.mode.is_folding() || self.external_folds {
             return;
         }
 
@@ -4813,7 +4936,7 @@ impl<M: InputModeKind> InputBaseState<M> {
     /// Incrementally update fold candidates after a text edit.
     /// Only traverses the edited region of the syntax tree instead of the full tree.
     fn update_fold_candidates_incremental(&mut self, edit_range: &Range<usize>, new_text: &str) {
-        if !self.mode.is_folding() {
+        if !self.mode.is_folding() || self.external_folds {
             return;
         }
 
@@ -5058,6 +5181,27 @@ impl<M: InputModeKind> EntityInputHandler for InputBaseState<M> {
             if ends_composition {
                 self.undo_manager.commit_transaction();
             }
+
+            // NotePad Pro patch: a typed letter (not a paste, an undo, an
+            // IME composition or an edit made by the application) glows.
+            self.typed = (!self.silent_replace_text
+                && !self.replaying_history
+                && self.ime_marked_range.is_none()
+                && self.selections.is_single()
+                && self.active_selection().is_empty()
+                && self.is_code_editor()
+                && !new_text.is_empty()
+                && new_text.graphemes(true).count() == 1
+                && !new_text.contains(['\n', '\r', '\t'])
+                && crate::input::typing_glow::enabled(cx))
+            .then(|| {
+                crate::input::typing_glow::Typed::next(
+                    self.typed,
+                    cx.background_executor().now(),
+                    self.cursor(),
+                    new_text.len(),
+                )
+            });
 
             if !self.silent_replace_text {
                 M::on_text_typed(self, &range, new_text, window, cx);

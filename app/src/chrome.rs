@@ -113,15 +113,6 @@ pub fn env_dot(id: impl Into<ElementId>, env: Environment, theme: &Theme) -> Sta
         .tooltip(move |window, cx| Tooltip::new(label).build(window, cx))
 }
 
-fn kind_icon(kind: FileKind) -> IconName {
-    match kind {
-        FileKind::Json => IconName::FileText,
-        FileKind::Xml => IconName::Settings2,
-        FileKind::Yaml => IconName::FileText,
-        FileKind::Other => IconName::File,
-    }
-}
-
 impl Workspace {
     pub(crate) fn doc_paths(&self) -> Vec<Option<&Path>> {
         self.tabs
@@ -129,7 +120,7 @@ impl Workspace {
             .map(|t| match t {
                 TabItem::Doc(d) => d.path.as_deref(),
                 TabItem::Log(l) => Some(l.path.as_path()),
-                TabItem::Compare(_) | TabItem::Iis(_) | TabItem::Search(_) => None,
+                TabItem::Compare(_) | TabItem::Iis(_) | TabItem::IisSite { .. } | TabItem::Services(_) | TabItem::Search(_) => None,
             })
             .collect()
     }
@@ -150,7 +141,7 @@ impl Workspace {
                         name,
                         folder,
                         false,
-                        IconName::FileText,
+                        crate::file_icons::file_icon(Some(&l.path), FileKind::Other, cx),
                         np_core::detect_environment(&l.path),
                     )
                 }
@@ -162,7 +153,7 @@ impl Workspace {
                         name,
                         folder,
                         d.dirty || d.conflict_on_disk,
-                        kind_icon(d.kind),
+                        crate::file_icons::file_icon(d.path.as_deref(), d.kind, cx),
                         env,
                     )
                 }
@@ -170,11 +161,13 @@ impl Workspace {
                     format!("⇄ {}", c.file_name),
                     String::new(),
                     false,
-                    IconName::PanelRight,
+                    Icon::new(IconName::PanelRight).text_color(muted),
                     None,
                 ),
-                TabItem::Iis(_) => ("IIS".to_string(), String::new(), false, IconName::Network, None),
-                TabItem::Search(_) => ("Find in Folder".to_string(), String::new(), false, IconName::Search, None),
+                TabItem::Iis(_) => ("IIS".to_string(), String::new(), false, Icon::new(IconName::Network).text_color(muted), None),
+                TabItem::IisSite { site, .. } => (self.site_title(site), "IIS site".to_string(), false, Icon::new(IconName::Globe).text_color(muted), None),
+                TabItem::Services(_) => ("Services".to_string(), String::new(), false, Icon::new(IconName::Settings).text_color(muted), None),
+                TabItem::Search(_) => ("Find in Folder".to_string(), String::new(), false, Icon::new(IconName::Search).text_color(muted), None),
             };
             let ws_entity = ws_entity.clone();
             Tab::new()
@@ -183,7 +176,7 @@ impl Workspace {
                         .id(("tab-body", id as usize))
                         .gap_1p5()
                         .items_center()
-                        .child(Icon::new(icon).xsmall().text_color(muted))
+                        .child(icon.xsmall())
                         .child(name)
                         .when_some(env, |el, e| {
                             el.child(env_dot(("tab-env", id as usize), e, &theme))
@@ -262,6 +255,7 @@ impl Workspace {
         let mut unsaved = Vec::new();
         let mut compares = Vec::new();
         let mut tools = Vec::new();
+        let mut iis = Vec::new();
         for (ix, t) in self.tabs.iter().enumerate() {
             match t {
                 TabItem::Log(l) => {
@@ -285,7 +279,8 @@ impl Workspace {
                     None => unsaved.push(ix),
                 },
                 TabItem::Compare(_) => compares.push(ix),
-                TabItem::Iis(_) | TabItem::Search(_) => tools.push(ix),
+                TabItem::Iis(_) | TabItem::IisSite { .. } | TabItem::Services(_) => iis.push(ix),
+                TabItem::Search(_) => tools.push(ix),
             }
         }
         let item = |ix: usize, cx: &mut Context<Self>| -> AnyElement {
@@ -298,16 +293,18 @@ impl Workspace {
                         .map(|n| n.to_string_lossy().into_owned())
                         .unwrap_or_default(),
                     false,
-                    IconName::FileText,
+                    crate::file_icons::file_icon(Some(&l.path), FileKind::Other, cx),
                 ),
                 TabItem::Doc(d) => (
                     d.file_name(),
                     d.dirty || d.conflict_on_disk,
-                    kind_icon(d.kind),
+                    crate::file_icons::file_icon(d.path.as_deref(), d.kind, cx),
                 ),
-                TabItem::Compare(c) => (format!("⇄ {}", c.file_name), false, IconName::PanelRight),
-                TabItem::Iis(_) => ("IIS".to_string(), false, IconName::Network),
-                TabItem::Search(_) => ("Find in Folder".to_string(), false, IconName::Search),
+                TabItem::Compare(c) => (format!("⇄ {}", c.file_name), false, Icon::new(IconName::PanelRight).text_color(theme.muted_foreground)),
+                TabItem::Iis(_) => ("IIS".to_string(), false, Icon::new(IconName::Network).text_color(theme.muted_foreground)),
+                TabItem::IisSite { site, .. } => (self.site_title(site), false, Icon::new(IconName::Globe).text_color(theme.muted_foreground)),
+                TabItem::Services(_) => ("Services".to_string(), false, Icon::new(IconName::Settings).text_color(theme.muted_foreground)),
+                TabItem::Search(_) => ("Find in Folder".to_string(), false, Icon::new(IconName::Search).text_color(theme.muted_foreground)),
             };
             let id = t.id();
             h_flex()
@@ -332,7 +329,7 @@ impl Workspace {
                         this.activate(ix, window, cx);
                     }
                 }))
-                .child(Icon::new(icon).xsmall().text_color(theme.muted_foreground))
+                .child(icon.xsmall())
                 .child(
                     div()
                         .flex_1()
@@ -428,6 +425,46 @@ impl Workspace {
                 list = list.child(item(ix, cx));
             }
         }
+        // The server: IIS and Windows services, always one click away on a
+        // machine that has them (never opened by themselves), with the tabs
+        // open from them.
+        let has_iis_tab = iis.iter().any(|ix| matches!(self.tabs[*ix], TabItem::Iis(_)));
+        let has_services_tab = iis.iter().any(|ix| matches!(self.tabs[*ix], TabItem::Services(_)));
+        let offer_iis = self.iis_available && !has_iis_tab;
+        let offer_services = self.services_available && !has_services_tab;
+        if offer_iis || offer_services || !iis.is_empty() {
+            list = list.child(header("Server".into(), None, None, 10_003));
+            let entry = |id: &'static str, icon: IconName, label: &'static str, keys: &'static str, cx: &mut Context<Self>, open: fn(&mut Self, &mut Window, &mut Context<Self>)| {
+                h_flex()
+                    .id(id)
+                    .h(px(26.))
+                    .pl_5()
+                    .pr_1()
+                    .gap_1p5()
+                    .items_center()
+                    .rounded(px(5.))
+                    .cursor_pointer()
+                    .text_color(theme.muted_foreground)
+                    .hover(|s| s.bg(theme.sidebar_accent.opacity(0.5)))
+                    .on_click(cx.listener(move |this, _, window, cx| open(this, window, cx)))
+                    .child(Icon::new(icon).xsmall())
+                    .child(div().flex_1().min_w_0().truncate().child(label))
+                    .child(div().text_xs().child(keys))
+            };
+            if offer_iis {
+                list = list.child(entry("side-iis-open", IconName::Network, "Pools and sites", crate::actions::keys("⌘⇧I"), cx, Self::open_iis_manager));
+            }
+            for ix in iis.iter().copied().filter(|ix| !matches!(self.tabs[*ix], TabItem::Services(_))) {
+                list = list.child(item(ix, cx));
+            }
+            if offer_services {
+                list = list.child(entry("side-services-open", IconName::Settings, "Windows services", "", cx, Self::open_services));
+            }
+            for ix in iis.iter().copied().filter(|ix| matches!(self.tabs[*ix], TabItem::Services(_))) {
+                list = list.child(item(ix, cx));
+            }
+            list = list.child(entry("side-server-info", IconName::Info, "This server", "", cx, Self::open_server_info));
+        }
         if !tools.is_empty() {
             list = list.child(header("Tools".into(), None, None, 10_002));
             for ix in tools {
@@ -487,12 +524,19 @@ impl Workspace {
 
     /// Breadcrumb for the active file. The folder that tells it apart from
     /// same-named open files is highlighted; production gets a red edge.
-    /// Our own title bar (Windows; `crate::custom_titlebar`): the menus, the
-    /// window title and the caption buttons, in the theme's colours. Windows
-    /// still snaps, maximizes on double click and shows Snap Layouts, since
-    /// the bar and buttons answer its hit tests (gpui_kit's TitleBar).
+    /// Our own title bar (`crate::own_titlebar`). Windows: the menus, the
+    /// command launcher showing the window title, and the caption buttons,
+    /// in the theme's colours; Windows still snaps, maximizes on double
+    /// click and shows Snap Layouts, since the bar and buttons answer its hit
+    /// tests (gpui_kit's TitleBar). macOS, as Xcode: the traffic lights, the
+    /// file's name over its folder, and the launcher in the middle.
     pub(crate) fn render_title_bar(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
-        let menu_bar = self.menu_bar.clone()?;
+        if !crate::own_titlebar() {
+            return None;
+        }
+        let Some(menu_bar) = self.menu_bar.clone() else {
+            return Some(self.render_unified_title_bar(cx));
+        };
         // The menus take clicks; the rest of the bar drags the window. On
         // Windows a press inside the drag area becomes a window move unless
         // something in front blocks it, so the menus sit in a blocking box
@@ -500,7 +544,7 @@ impl Workspace {
         let names: Vec<String> = crate::actions::menus(true).iter().map(|m| m.name.to_string()).collect();
         let menus_width: f32 = names.iter().map(|n| n.chars().count() as f32 * 7.2 + 18.).sum::<f32>()
             + 4. * names.len().saturating_sub(1) as f32;
-        let theme = cx.theme();
+        let pill = self.launcher_pill(self.window_title.clone().into(), cx);
         Some(
             TitleBar::new()
                 .child(
@@ -518,22 +562,136 @@ impl Workspace {
                                 .occlude()
                                 .child(menu_bar),
                         )
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .text_center()
-                                .text_xs()
-                                .text_color(theme.muted_foreground)
-                                .truncate()
-                                .child(self.window_title.clone()),
-                        )
+                        .child(h_flex().flex_1().min_w_0().justify_center().child(pill))
                         // Balances the menus against the three caption buttons
-                        // (34 px each) so the title sits in the middle.
+                        // (34 px each) so the launcher sits in the middle.
                         .child(div().flex_shrink(1.).w(px((menus_width - 102.).max(0.)))),
                 )
                 .into_any_element(),
         )
+    }
+
+    /// macOS: one bar for the window, as Xcode has (no separate title row).
+    fn render_unified_title_bar(&self, cx: &mut Context<Self>) -> AnyElement {
+        let theme = cx.theme().clone();
+        // "● web.config — Reports — Sightframe": the name, then where.
+        let t = self.window_title.as_str();
+        let (dirty, t) = match t.strip_prefix("\u{25cf} ") {
+            Some(rest) => (true, rest),
+            None => (false, t),
+        };
+        let mut parts: Vec<&str> = t.split(" \u{2014} ").collect();
+        if parts.last() == Some(&"Sightframe") && parts.len() > 1 {
+            parts.pop();
+        }
+        let name = parts.first().copied().unwrap_or("Sightframe").to_string();
+        let mut sub: Vec<String> = parts.iter().skip(1).map(|s| s.to_string()).collect();
+        let env = match self.tabs.get(self.active) {
+            Some(TabItem::Doc(d)) => d.path.as_deref().and_then(np_core::detect_environment),
+            Some(TabItem::Log(l)) => np_core::detect_environment(&l.path),
+            _ => None,
+        };
+        let icon = match self.tabs.get(self.active) {
+            Some(TabItem::Doc(d)) => {
+                if d.path.is_none() {
+                    sub.push("Not saved yet".into());
+                }
+                crate::file_icons::file_icon(d.path.as_deref(), d.kind, cx)
+            }
+            Some(TabItem::Log(l)) => crate::file_icons::file_icon(Some(&l.path), FileKind::Other, cx),
+            Some(TabItem::Iis(_) | TabItem::IisSite { .. }) => Icon::new(IconName::Network).text_color(theme.primary),
+            Some(TabItem::Services(_)) => Icon::new(IconName::Settings2).text_color(theme.primary),
+            Some(TabItem::Search(_)) => Icon::new(IconName::Search).text_color(theme.primary),
+            Some(TabItem::Compare(_)) => Icon::new(IconName::PanelRight).text_color(theme.primary),
+            None => Icon::new(IconName::File).text_color(theme.primary),
+        };
+        if dirty {
+            sub.push("Edited".into());
+        }
+        let subtitle = sub.join(" \u{b7} ");
+        TitleBar::new()
+            .h(px(38.))
+            .child(
+                h_flex()
+                    .h_full()
+                    .flex_1()
+                    .min_w_0()
+                    .pr_3()
+                    .gap_3()
+                    .items_center()
+                    .child(
+                        h_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .gap_2()
+                            .items_center()
+                            .child(icon.small())
+                            .child(
+                                v_flex()
+                                    .min_w_0()
+                                    .child(
+                                        h_flex()
+                                            .gap_1p5()
+                                            .items_center()
+                                            .child(
+                                                div()
+                                                    .text_sm()
+                                                    .line_height(px(16.))
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .text_color(theme.foreground)
+                                                    .truncate()
+                                                    .child(name),
+                                            )
+                                            .when_some(env, |el, e| el.child(env_dot("title-env", e, &theme))),
+                                    )
+                                    .when(!subtitle.is_empty(), |el| {
+                                        el.child(
+                                            div()
+                                                .text_xs()
+                                                .line_height(px(14.))
+                                                .text_color(theme.muted_foreground)
+                                                .truncate()
+                                                .child(subtitle),
+                                        )
+                                    }),
+                            ),
+                    )
+                    .child(self.launcher_pill("Search commands".into(), cx))
+                    .child(div().flex_1().min_w_0()),
+            )
+            .into_any_element()
+    }
+
+    /// The command launcher's button: a search field look, with its
+    /// shortcut, so it is found without knowing the shortcut.
+    fn launcher_pill(&self, label: SharedString, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let theme = cx.theme();
+        let (fg, border, bg, hover) = (theme.muted_foreground, theme.border, theme.background, theme.secondary);
+        h_flex()
+            .id("launcher-pill")
+            // Windows: in front of the drag area, so a press is a click.
+            .occlude()
+            .flex_shrink_0()
+            .w(px(320.))
+            .h(px(24.))
+            .px_2()
+            .gap_2()
+            .items_center()
+            .rounded_md()
+            .border_1()
+            .border_color(border)
+            .bg(bg.opacity(0.7))
+            .hover(move |s| s.bg(hover))
+            .cursor_pointer()
+            .text_xs()
+            .text_color(fg)
+            .child(Icon::new(IconName::Search).xsmall())
+            .child(div().flex_1().min_w_0().truncate().child(label))
+            .child(div().flex_shrink_0().opacity(0.8).child(keys("\u{2318}\u{21e7}P")))
+            // The bar moves the window on a press nobody took.
+            .on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default())
+            .on_click(cx.listener(|this, _, window, cx| this.open_launcher(window, cx)))
+            .tooltip(|window, cx| Tooltip::new("Command Launcher: every command, and generators").build(window, cx))
     }
 
     pub(crate) fn render_path_bar(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
@@ -559,7 +717,7 @@ impl Workspace {
                     .map(|n| n.to_string_lossy().into_owned())
                     .unwrap_or_default(),
             ),
-            TabItem::Compare(_) | TabItem::Iis(_) | TabItem::Search(_) => return None,
+            TabItem::Compare(_) | TabItem::Iis(_) | TabItem::IisSite { .. } | TabItem::Services(_) | TabItem::Search(_) => return None,
         };
         let Some(path) = path else {
             return Some(bar().child("Untitled — not saved yet").into_any_element());
@@ -648,6 +806,14 @@ impl Workspace {
             crumbs = crumbs.child(el);
         }
 
+        // The key or element at the caret, after the file name.
+        if let Some(TabItem::Doc(d)) = self.tabs.get(self.active)
+            && self.settings.path_bar_keys
+            && let Some(outline) = d.outline.clone()
+        {
+            crumbs = self.key_crumbs(crumbs, d.id, outline, d.editor.read(cx).cursor(), cx);
+        }
+
         let mut row = bar()
             .when_some(env, |el, e| {
                 el.child(div().pr_1().child(env_badge(e, &theme)))
@@ -694,6 +860,102 @@ impl Workspace {
             )
             .into_any_element(),
         )
+    }
+
+    /// `› Logging › LogLevel › Default` for the caret's place in the file. Each
+    /// part opens a menu of its neighbours; a last `›` lists what is inside.
+    fn key_crumbs(
+        &self,
+        mut crumbs: Div,
+        doc: u64,
+        outline: std::sync::Arc<np_formats::outline::Outline>,
+        caret: usize,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        /// Longer menus end with a count, not a thousand rows.
+        const MENU_MAX: usize = 300;
+        let theme = cx.theme().clone();
+        let short = |s: String| -> String {
+            if s.chars().count() > 40 {
+                format!("{}\u{2026}", s.chars().take(39).collect::<String>())
+            } else {
+                s
+            }
+        };
+        let sep = || {
+            div()
+                .px_0p5()
+                .text_color(theme.muted_foreground.opacity(0.6))
+                .child("\u{203a}")
+        };
+        let ws = cx.entity().downgrade();
+        let shared = outline.clone();
+        let menu_of = move |list: Vec<usize>, current: Option<usize>| {
+            let (o, ws) = (shared.clone(), ws.clone());
+            move |mut menu: gpui_kit::component::menu::PopupMenu, _: &mut Window, _: &mut Context<gpui_kit::component::menu::PopupMenu>| {
+                for &i in list.iter().take(MENU_MAX) {
+                    let (path, ws) = (o.path(i), ws.clone());
+                    let label = if o.items[i].has_children { format!("{} \u{203a}", short(o.label(i))) } else { short(o.label(i)) };
+                    menu = menu.item(PopupMenuItem::new(label).checked(current == Some(i)).on_click(move |_, window, cx| {
+                        let _ = ws.update(cx, |this, cx| this.jump_to_path(doc, &path, window, cx));
+                    }));
+                }
+                if list.len() > MENU_MAX {
+                    menu = menu.label(format!("and {} more", list.len() - MENU_MAX));
+                }
+                menu
+            }
+        };
+        let chain = outline.chain_at(caret);
+        // Long chains: the last four parts.
+        let skip = chain.len().saturating_sub(4);
+        if skip > 0 {
+            crumbs = crumbs.child(sep()).child(div().px_0p5().child("\u{2026}"));
+        }
+        for (n, &ix) in chain.iter().enumerate().skip(skip) {
+            crumbs = crumbs.child(sep()).child(
+                Button::new(("key-crumb", n))
+                    .label(short(outline.label(ix)))
+                    .xsmall()
+                    .ghost()
+                    .dropdown_menu(menu_of(outline.siblings(ix), Some(ix))),
+            );
+        }
+        let inner = outline.children(chain.last().copied());
+        if !inner.is_empty() {
+            crumbs = crumbs.child(
+                Button::new("key-crumb-inside")
+                    .label("\u{203a}")
+                    .xsmall()
+                    .ghost()
+                    .tooltip(if chain.is_empty() { "Go to a top-level key" } else { "Go to a key inside" })
+                    .dropdown_menu(menu_of(inner, None)),
+            );
+        }
+        crumbs
+    }
+
+    /// Put the caret on the key or element at `path` (as the outline writes
+    /// it), found again in the current text.
+    pub(crate) fn jump_to_path(&mut self, doc: u64, path: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(d) = self.doc(doc) else { return };
+        let text = d.text(cx);
+        let start = match d.kind {
+            FileKind::Json => np_formats::json::block_span(&text, path).map(|r| r.start),
+            FileKind::Xml => np_formats::xml::element_span(&text, path).map(|r| r.start),
+            FileKind::Yaml | FileKind::Other => None,
+        };
+        let Some(start) = start else {
+            self.notify_info(format!("{path} is no longer in the file."), window, cx);
+            return;
+        };
+        d.editor.clone().update(cx, |state, cx| {
+            let pos = state.text().offset_to_position(start);
+            // Open any fold hiding the target, or the caret stops at its edge.
+            state.unfold_at(pos, cx);
+            state.set_cursor_position(pos, window, cx);
+            state.focus(window, cx);
+        });
     }
 
     pub(crate) fn render_conflict_banner(
@@ -988,7 +1250,7 @@ impl Workspace {
             };
             deferred(
                 anchored()
-                    .position(point(at.x + px(12.), at.y + px(18.)))
+                    .position(at)
                     .snap_to_window_with_margin(px(8.))
                     .child(
                         v_flex()
@@ -1024,17 +1286,76 @@ impl Workspace {
             )
             .with_priority(2)
         });
+        // A gear just after the connection string the caret is on (any kind:
+        // SQL Server, MySQL, PostgreSQL, Oracle, Azure, Redis, …), like a
+        // lightbulb: opens the editor, with Test connection. Found in the
+        // analysis' key list, so it costs one look-up per frame.
+        // The line under the pointer first, else the caret's.
+        let gear = {
+            let row = d.editor.read(cx).text().offset_to_point(d.editor.read(cx).cursor()).row;
+            d.conn_strings
+                .iter()
+                .find(|(p, _, _)| self.hover_conn.as_deref() == Some(p.as_str()))
+                .or_else(|| d.conn_strings.iter().find(|(_, _, line)| *line == row))
+                .map(|(p, span, _)| (p.clone(), span.clone()))
+        }
+        .and_then(|(path, span)| {
+            let b = d.editor.clone().update(cx, |s, cx| {
+                // After a comma that follows the value, not on top of it.
+                let comma = s.text().slice(span.end..(span.end + 1).min(s.text().len())) == ",";
+                let end = span.end + usize::from(comma);
+                s.range_bounds(end.saturating_sub(1)..end, window, cx)
+            })?;
+            Some((path, b))
+        })
+        .map(|(path, b)| {
+            let ws = cx.entity().downgrade();
+            let top = b.top() + (b.size.height - px(20.)).max(px(0.)) / 2.;
+            deferred(
+                anchored().position(point(b.right() + px(8.), top)).child(
+                    Button::new("cs-gear")
+                        .icon(IconName::Settings)
+                        .xsmall()
+                        .ghost()
+                        .tooltip("Edit this connection string, or test it (name, port, certificate)")
+                        .on_click(move |_, window, cx| {
+                            let _ = ws.update(cx, |this, cx| this.edit_connection_string(Some(path.clone()), window, cx));
+                        }),
+                ),
+            )
+            .with_priority(1)
+        });
         div()
             .size_full()
-            .on_mouse_move(cx.listener(move |this, e: &MouseMoveEvent, _, cx| {
-                let now = editor.read(cx).hovered_diagnostic().map(|d| (d.diagnostic.message.clone(), d.diagnostic.severity));
+            .on_mouse_move(cx.listener(move |this, e: &MouseMoveEvent, window, cx| {
+                // Which connection string's line the pointer is on (anywhere
+                // along it): its gear shows. Redrawn only when that changes.
+                let hovered = this.active_doc().filter(|d| !d.conn_strings.is_empty()).and_then(|d| {
+                    let (editor, list) = (d.editor.clone(), d.conn_strings.clone());
+                    list.iter().find_map(|(path, span, _)| {
+                        let b = editor.update(cx, |s, cx| s.range_bounds(span.end.saturating_sub(1)..span.end, window, cx))?;
+                        (e.position.y >= b.top() && e.position.y < b.bottom()).then(|| path.clone())
+                    })
+                });
+                if hovered != this.hover_conn {
+                    this.hover_conn = hovered;
+                    cx.notify();
+                }
+                let state = editor.read(cx);
+                let now = state.hovered_diagnostic().map(|d| (d.diagnostic.message.clone(), d.diagnostic.severity));
+                // Just under the squiggle, starting where it starts (the
+                // pointer's place only when the editor has no layout for it).
+                let anchor = state
+                    .hovered_diagnostic_bounds()
+                    .map(|b| point(b.left(), b.bottom() + px(2.)))
+                    .unwrap_or(e.position + point(px(12.), px(18.)));
                 let before = this.hover_issue.as_ref().map(|(m, s, _)| (m.clone(), *s));
                 match now {
                     Some((message, severity)) => {
-                        // Follow the pointer only for a new problem, so the
-                        // card stays put while reading it.
+                        // Placed once per problem, so the card stays put while
+                        // reading it.
                         if before.as_ref() != Some(&(message.clone(), severity)) {
-                            this.hover_issue = Some((message, severity, e.position));
+                            this.hover_issue = Some((message, severity, anchor));
                             cx.notify();
                         }
                     }
@@ -1046,6 +1367,7 @@ impl Workspace {
                 }
             }))
             .child(main)
+            .children(gear)
             .children(card)
             .into_any_element()
     }
@@ -1053,10 +1375,14 @@ impl Workspace {
     fn render_main_inner(&self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         match self.tabs.get(self.active) {
             Some(TabItem::Log(l)) => crate::logview::render_log(self, l, window, cx),
-            Some(TabItem::Doc(d)) => Editor::new(&d.editor)
-                .context_menu(|menu, _, _| {
+            Some(TabItem::Doc(d)) => {
+                let ws = cx.entity();
+                Editor::new(&d.editor)
+                .context_menu(move |menu, _, cx| {
                     use gpui_kit::component::input::{Copy, Cut, Paste, SelectAll};
-                    menu.menu("Cut", Box::new(Cut))
+                    let picked = ws.read(cx).compare_block.is_some();
+                    let web = ws.read(cx).active_doc().is_some_and(|d| d.snippets == crate::json_snippets::Mode::WebConfig);
+                    let menu = menu.menu("Cut", Box::new(Cut))
                         .menu("Copy", Box::new(Copy))
                         .menu("Paste", Box::new(Paste))
                         .menu("Select All", Box::new(SelectAll))
@@ -1070,17 +1396,33 @@ impl Workspace {
                         .separator()
                         .menu("Find and Replace", Box::new(FindReplace))
                         .menu("Compare with Saved Version", Box::new(CompareWithSaved))
+                        .separator()
+                        .menu("Compare Section With\u{2026}", Box::new(CompareSectionWith))
+                        .menu("Select Block for Compare", Box::new(SelectBlockForCompare));
+                    let menu = if web {
+                        menu.separator().menu("web.config Commands\u{2026}", Box::new(ShowWebConfigCommands))
+                    } else {
+                        menu
+                    };
+                    if picked {
+                        menu.menu("Compare with Selected Block", Box::new(CompareWithSelectedBlock))
+                    } else {
+                        menu
+                    }
                 })
                 .bordered(false)
                 .p_0()
                 .h(relative(1.))
                 .font_family(cx.theme().mono_font_family.clone())
                 .text_size(self.editor_font_size(cx))
-                .into_any_element(),
+                .into_any_element()
+            }
             Some(TabItem::Compare(c)) => {
                 crate::panels::render_compare(self, c, cx).into_any_element()
             }
             Some(TabItem::Iis(v)) => crate::iis_ui::render_iis(self, v, cx),
+            Some(TabItem::IisSite { site, .. }) => crate::iis_ui::render_site_tab(self, site, cx),
+            Some(TabItem::Services(v)) => crate::services_ui::render_services(self, v, cx),
             Some(TabItem::Search(v)) => crate::folder_search::render_folder_search(v, cx),
             None => div().into_any_element(),
         }
@@ -1118,7 +1460,8 @@ impl Workspace {
             };
 
         let (health_label, health_color) = match &doc.report {
-            None => ("Plain text".to_string(), theme.muted_foreground),
+            // No checks for this kind (the language is on the right).
+            None => ("Not checked".to_string(), theme.muted_foreground),
             Some(r) if r.errors() > 0 => (format!("✕ {} error(s)", r.errors()), theme.danger),
             Some(r) if r.warnings() > 0 => {
                 (format!("⚠ {} warning(s)", r.warnings()), theme.warning)
@@ -1164,6 +1507,14 @@ impl Workspace {
                 crate::actions::keys("Keys and effective settings (⌘⇧O)"),
             ));
         }
+        if matches!(doc.kind, FileKind::Json | FileKind::Xml) {
+            bar = bar.left(panel_button(
+                "sb-tree",
+                Panel::Tree,
+                div().child("Tree").into_any_element(),
+                crate::actions::keys("The file as a tree (⌘⇧J)"),
+            ));
+        }
         if doc.path.is_some() {
             bar = bar.left(panel_button(
                 "sb-history",
@@ -1183,12 +1534,6 @@ impl Workspace {
                 Panel::Changes,
                 div().child(changes).into_any_element(),
                 crate::actions::keys("Tracked folder: changes, checkpoints, restore, blame (⌘⇧K)"),
-            ));
-            bar = bar.left(panel_button(
-                "sb-iis",
-                Panel::Iis,
-                div().child("IIS").into_any_element(),
-                crate::actions::keys("Log folders and permissions (⌘⇧I)"),
             ));
         }
         if doc.lossy {

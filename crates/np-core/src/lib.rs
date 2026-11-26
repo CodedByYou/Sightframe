@@ -1,4 +1,4 @@
-//! Core document model for NotePad Pro.
+//! Core document model for Sightframe.
 //!
 //! Everything here is UI-free: reading a file into editable text while
 //! remembering exactly how it was stored (encoding, BOM, line endings), writing
@@ -12,13 +12,16 @@ mod labels;
 mod language;
 mod paths;
 pub mod priority;
+pub mod secrets;
 
 pub use encoding::{
     LineEnding, TextEncoding, decode, decode_as, decode_as_checked, encode, unencodable,
 };
 pub use environment::{Environment, Risk, Segment, breadcrumb, detect_environment};
 pub use file::{
-    DiskStamp, FileError, LoadedFile, clean_path, disk_stamp, interrupted_saves, load, save_atomic,
+    DiskStamp, FileError, LoadedFile, clean_path, disk_stamp, in_place_saves, interrupted_saves, load, replace_file_from,
+    replace_file_with,
+    save_atomic,
 };
 pub use labels::{display_path, tab_labels};
 pub use language::{FileKind, detect_kind, highlight_language};

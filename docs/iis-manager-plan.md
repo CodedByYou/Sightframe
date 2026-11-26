@@ -1,7 +1,16 @@
 # IIS Manager add-on
 
-Status (2026-11-25): **milestones 1 and 2 built**, tested on macOS against
-sample appcmd output; **not yet run against a real IIS**. See *Built* at the end.
+Status (2026-11-26): milestones 1 and 2 built, plus much more since (sites view,
+pool and site settings, new pools and sites, deploy with release folders,
+runtime and certificate checks, Windows services). Run and tested on a real
+IIS (Windows Server 2025 VM). The *Built* list below describes the first
+version only; the README describes the current one.
+
+**Next (planned 2026-11-26):** where each setting comes from (inherited,
+overridden, locked across applicationHost.config and the web.config files),
+and troubleshooting (worker-process CPU and memory, recycle and crash history
+from the event log, clickable 500.19 / 500.3x errors). Both wait on captured
+output from a real server, requested from the VM.
 
 ## Goal
 
@@ -148,9 +157,8 @@ IIS — 4 pools · 6 sites                     [Refresh]  auto-refresh 5 s
   server. Actions in the demo change only what is on screen.
 
 **Still to do:**
-- Run on a real server.
 - Replace the fixtures with real appcmd output (the commands are listed above).
-- Milestones 3 and 4: jump from an open `web.config` to its pool; per-app log
-  status inside the pool view; worker-process memory; event-log errors.
+- Jump from an open `web.config` to its pool; worker-process memory; event-log
+  errors (the troubleshooting sprint above).
 - Track a site folder in one click (today: *Open folder*, then *Track Folder*).
 

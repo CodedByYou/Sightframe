@@ -32,6 +32,10 @@ pub enum TabItem {
     Iis(crate::iis_ui::IisView),
     /// Find in Folder (one at most).
     Search(crate::folder_search::SearchView),
+    /// One IIS site, in its own tab: a view of the IIS tab's data.
+    IisSite { id: u64, site: String },
+    /// Windows services (one at most).
+    Services(crate::services_ui::ServicesView),
 }
 
 impl TabItem {
@@ -42,6 +46,8 @@ impl TabItem {
             TabItem::Log(l) => l.id,
             TabItem::Iis(v) => v.id,
             TabItem::Search(v) => v.id,
+            TabItem::IisSite { id, .. } => *id,
+            TabItem::Services(v) => v.id,
         }
     }
 }
@@ -71,6 +77,8 @@ pub struct Workspace {
     pub(crate) active: usize,
     next_id: u64,
     closed: Vec<PathBuf>,
+    /// The first block of a block compare, once picked.
+    pub(crate) compare_block: Option<compare::PickedBlock>,
     /// Pending hand-back of freed memory after closing tabs (`schedule_memory_release`).
     release_task: Task<()>,
     pub(crate) settings: Settings,
@@ -81,6 +89,9 @@ pub struct Workspace {
     pub(crate) keys_filter: Entity<InputState>,
     pub(crate) keys_effective: bool,
     pub(crate) layers: Option<LayersView>,
+    /// Keys panel → "Across files": where values come from (`sources_ui`).
+    pub(crate) sources_view: Option<crate::sources_ui::SourcesView>,
+    pub(crate) keys_sources: bool,
     /// Environment chosen per layered set (keyed by base file path).
     layer_choice: HashMap<PathBuf, Option<String>>,
     pub(crate) snapshot_label: Entity<InputState>,
@@ -101,7 +112,15 @@ pub struct Workspace {
     pub(crate) window_title: String,
     /// The problem under the mouse in the editor (its message, severity,
     /// and where the pointer is), shown as a card next to it.
+    /// The Services tab's last failed action (shown as a banner there).
+    pub(crate) services_error: Option<String>,
+    pub(crate) services_available: bool,
     pub(crate) hover_issue: Option<(SharedString, gpui_kit::component::highlighter::DiagnosticSeverity, Point<Pixels>)>,
+    /// The connection string whose line the pointer is on (its key path):
+    /// its gear shows (`chrome::render_main`).
+    pub(crate) hover_conn: Option<String>,
+    /// The Tree panel's open containers and scroll (`tree_ui`).
+    pub(crate) tree: crate::tree_ui::TreeState,
     /// The menus drawn in our own title bar (`crate::custom_titlebar`).
     pub(crate) menu_bar: Option<Entity<gpui_kit::component::menu::AppMenuBar>>,
     issue_cursor: usize,
@@ -113,7 +132,16 @@ pub struct Workspace {
 
 impl Workspace {
     pub fn new(window: &mut Window, requests: crate::OpenRequests, cx: &mut Context<Self>) -> Self {
-        let settings = Settings::load();
+        let mut settings = Settings::load();
+        // The IIS check panel moved into the IIS tab (under each application):
+        // a remembered open one is not shown again.
+        if settings.panel == Some(Panel::Iis) {
+            settings.panel = None;
+        }
+        // Hidden typing glow; the probe can show it without the setting.
+        cx.set_global(gpui_base::input::TypingGlow(
+            settings.typing_glow || std::env::var_os("NOTEPADPRO_PROBE_GLOW").is_some(),
+        ));
         let find = FindBar::new(window, cx);
         let mut input = |placeholder: &'static str| {
             cx.new(|cx| InputState::new(window, cx).placeholder(placeholder))
@@ -196,15 +224,21 @@ impl Workspace {
 
         // Notice files changed by other programs (deployments, scripts).
         let watcher = cx.spawn_in(window, async move |this, cx| {
+            let mut tick: u32 = 0;
             loop {
                 cx.background_executor()
                     .timer(Duration::from_millis(1500))
                     .await;
+                tick = tick.wrapping_add(1);
                 // Tracked folder: notice added/changed/deleted files, wherever
-                // the change came from.
-                let _ = this.update(cx, |this, cx| {
-                    this.refresh_track_status(cx);
-                    this.refresh_folders(cx);
+                // the change came from. Folder scans walk up to thousands of
+                // files: in the background (another app in front) every 9 s.
+                // Followed logs keep the fast pace.
+                let _ = this.update_in(cx, |this, window, cx| {
+                    if in_front(window) || tick.is_multiple_of(6) {
+                        this.refresh_track_status(cx);
+                        this.refresh_folders(cx);
+                    }
                     this.log_tick(cx);
                     if std::mem::take(&mut this.settings_dirty) {
                         this.settings.save();
@@ -269,6 +303,7 @@ impl Workspace {
             tabs: Vec::new(),
             active: 0,
             next_id: 1,
+            compare_block: None,
             closed: Vec::new(),
             release_task: Task::ready(()),
             settings,
@@ -282,6 +317,8 @@ impl Workspace {
             keys_filter,
             keys_effective: true,
             layers: None,
+            sources_view: None,
+            keys_sources: false,
             layer_choice: HashMap::new(),
             snapshot_label,
             iis_account,
@@ -295,6 +332,10 @@ impl Workspace {
             track_inputs,
             window_title: String::new(),
             hover_issue: None,
+            hover_conn: None,
+            tree: Default::default(),
+            services_error: None,
+            services_available: crate::services_ui::services_available(),
             menu_bar: crate::custom_titlebar()
                 .then(|| gpui_kit::component::menu::AppMenuBar::new(cx)),
             issue_cursor: 0,
@@ -304,6 +345,12 @@ impl Workspace {
             _os_opens: os_opens,
         };
         this.restore_folders(cx);
+        // NOTEPADPRO_PROBE_THEME: a theme for this probe run (never saved).
+        if probe_mode()
+            && let Ok(t) = std::env::var("NOTEPADPRO_PROBE_THEME")
+        {
+            this.settings.theme = Some(t);
+        }
         crate::theme::apply(this.settings.theme.as_deref(), cx);
         // Follow the system light/dark switch unless a theme was chosen.
         let appearance = cx.observe_window_appearance(window, |this, _, cx| {
@@ -414,7 +461,7 @@ impl Workspace {
     }
 
     /// Text of a file: from its open tab (unsaved edits included) or disk.
-    fn text_of(&self, path: &Path, cx: &App) -> String {
+    pub(crate) fn text_of(&self, path: &Path, cx: &App) -> String {
         match self.doc_by_path(path) {
             Some(d) => d.text(cx),
             None => std::fs::read(path)
@@ -499,8 +546,10 @@ impl Workspace {
                 }
                 self.add_doc(doc, window, cx);
                 if mixed {
+                    // Named: it may show while another tab is in front.
+                    let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
                     self.notify_info(
-                        "This file mixes line endings. Saving normalises them to the one shown in the status bar.",
+                        format!("{name} mixes line endings. Saving normalises them to the one shown in its status bar."),
                         window,
                         cx,
                     );
@@ -546,6 +595,7 @@ impl Workspace {
         self.refresh_find(cx);
         self.reload_history_list();
         self.refresh_layers(cx);
+        self.refresh_sources(cx);
         self.sync_tracker(cx);
         if self.settings.panel == Some(Panel::Iis) {
             self.run_iis_check(None, cx);
@@ -603,7 +653,12 @@ impl Workspace {
         {
             self.closed.push(p.clone());
         }
+        let was_iis = matches!(self.tabs[ix], TabItem::Iis(_));
         self.tabs.remove(ix);
+        // Site tabs show the IIS tab's data: they go with it.
+        if was_iis {
+            self.tabs.retain(|t| !matches!(t, TabItem::IisSite { .. }));
+        }
         self.schedule_memory_release(cx);
         if self.tabs.is_empty() {
             self.active = 0;
@@ -624,9 +679,9 @@ impl Workspace {
     fn on_doc_changed(&mut self, id: u64, cx: &mut Context<Self>) {
         if let Some(doc) = self.doc_mut(id) {
             doc.recompute_dirty(cx);
-            // Line numbers moved: our fold ranges are stale until the next
-            // analysis (the editor's own brace folding covers the gap; with
-            // lazy JSON colouring there are briefly no fold arrows).
+            // Line numbers may have moved: our fold ranges are stale until
+            // the next analysis. The editor shifts the copy it has (ranges
+            // around the edit stretch with it), so the arrows stay meanwhile.
             doc.folds.clear();
             if let Some(shared) = &doc.lazy_json {
                 shared.borrow_mut().clear();
@@ -662,7 +717,7 @@ impl Workspace {
             }
             // Plain text has no health check, keys or folds: skip copying
             // the whole text (it can be large) just to find nothing.
-            let Ok(Some((kind, text, rope, path, keys))) = this.update(cx, |this, cx| {
+            let Ok(Some((kind, text, rope, path, keys, outline_src))) = this.update(cx, |this, cx| {
                 // The key list (a string per setting) only while the Keys
                 // panel shows it.
                 let panel_open = !crate::opts::on(crate::opts::LAZY_KEYS)
@@ -676,7 +731,12 @@ impl Workspace {
                         && crate::opts::on(crate::opts::STREAM);
                     let rope = stream.then(|| d.editor.read(cx).text().clone());
                     let text = (d.kind != FileKind::Other && !stream).then(|| d.text(cx));
-                    (d.kind, text, rope, d.path.clone(), keys)
+                    // The path bar's outline: JSON and XML, not too large.
+                    let outline_src = (matches!(d.kind, FileKind::Json | FileKind::Xml)
+                        && (this.settings.path_bar_keys || this.settings.panel == Some(Panel::Tree))
+                        && d.editor.read(cx).text().len() <= document::OUTLINE_MAX_BYTES)
+                        .then(|| text.clone().unwrap_or_else(|| d.text(cx)));
+                    (d.kind, text, rope, d.path.clone(), keys, outline_src)
                 })
             }) else {
                 return;
@@ -701,9 +761,20 @@ impl Workspace {
                 }
                 (None, None) => (None, Vec::new(), Vec::new()),
             };
+            let outline = match outline_src {
+                Some(src) => cx.background_spawn(async move { document::outline(kind, &src) }).await,
+                None => None,
+            };
             let _ = this.update(cx, |this, cx| {
                 if let Some(doc) = this.doc_mut(id) {
                     doc.report = report;
+                    doc.conn_strings = std::rc::Rc::new(
+                        entries
+                            .iter()
+                            .filter(|e| np_formats::connstr::looks_like(&e.path, &e.value))
+                            .map(|e| (e.path.clone(), e.span.clone(), e.line))
+                            .collect(),
+                    );
                     doc.entries = entries;
                     doc.keys = if keys {
                         document::Keys::Built
@@ -711,6 +782,11 @@ impl Workspace {
                         document::Keys::Off
                     };
                     doc.analyzed += 1;
+                    // A text that does not parse (mid-edit) keeps the last
+                    // outline, so the path bar does not flicker while typing.
+                    if outline.is_some() || !matches!(kind, FileKind::Json | FileKind::Xml) {
+                        doc.outline = outline;
+                    }
                     if probe_mode() {
                         // Deferred: the rest of this update runs first.
                         cx.spawn(async move |this, cx| {
@@ -729,9 +805,11 @@ impl Workspace {
                             .collect();
                     }
                     doc.folds = folds;
+                    doc.folds_applied = false;
                 }
                 this.refresh_compares_for(id, cx);
                 this.refresh_layers(cx);
+                this.refresh_sources(cx);
                 cx.notify();
             });
         });
@@ -1456,7 +1534,16 @@ impl Workspace {
 
     // ----- compare -----------------------------------------------------------------------
 
-    fn side_of(&self, id: u64, cx: &App) -> Option<Side> {
+    /// In Read-Only Mode, say so and refuse: for every action that starts,
+    /// stops, changes or deploys anything on the server.
+    pub(crate) fn read_only_refuses(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if self.settings.read_only {
+            self.notify_info("Read-Only Mode is on (View menu): nothing on the server is changed from Sightframe.", window, cx);
+        }
+        self.settings.read_only
+    }
+
+    pub(crate) fn side_of(&self, id: u64, cx: &App) -> Option<Side> {
         let d = self.doc(id)?;
         Some(Side {
             title: d
@@ -1945,15 +2032,35 @@ impl Workspace {
     // ----- panels and preferences -----------------------------------------------------------
 
     pub(crate) fn set_panel(&mut self, panel: Option<Panel>, cx: &mut Context<Self>) {
+        if self.settings.panel == Some(Panel::Tree) && panel != Some(Panel::Tree) {
+            self.tree.release();
+            // The outlines were kept for the tree only: drop them too.
+            if !self.settings.path_bar_keys {
+                for t in &mut self.tabs {
+                    if let TabItem::Doc(d) = t {
+                        d.outline = None;
+                    }
+                }
+            }
+        }
         self.settings.panel = panel;
         self.settings.save();
         match panel {
             Some(Panel::History) => self.reload_history_list(),
             Some(Panel::Iis) => self.run_iis_check(None, cx),
-            Some(Panel::Keys) => self.refresh_layers(cx),
+            Some(Panel::Keys) => {
+                self.refresh_layers(cx);
+                self.refresh_sources(cx);
+            }
             Some(Panel::Changes) => {
                 self.sync_tracker(cx);
                 self.refresh_track_status(cx);
+            }
+            // The tree needs the outline (kept only with the path bar's keys on).
+            Some(Panel::Tree) => {
+                if let Some(id) = self.active_doc().filter(|d| d.outline.is_none()).map(|d| d.id) {
+                    self.schedule_analyze(id, false, cx);
+                }
             }
             _ => {}
         }
@@ -1990,15 +2097,15 @@ impl Workspace {
         width < column * 110.
     }
 
-    /// Keep our fold ranges on the active editor; its highlighter replaces
-    /// them with brace-only ranges whenever it re-parses.
+    /// Put our fold ranges on the active editor after each analysis, and
+    /// again if a highlighter change replaced them with its own.
     fn sync_folds(&mut self, cx: &mut Context<Self>) {
         let Some(doc) = self.active_doc() else { return };
         if doc.folds.is_empty() {
             return;
         }
         // Cheap check (runs every frame): count and both ends.
-        let same = {
+        let same = doc.folds_applied && {
             let have = doc.editor.read(cx).fold_candidates();
             let eq = |h: &gpui_kit::component::input::FoldRange, f: &(usize, usize)| {
                 h.start_line == f.0 && h.end_line == f.1
@@ -2020,7 +2127,10 @@ impl Workspace {
                 .map(|(a, b)| gpui_kit::component::input::FoldRange::new(*a, *b))
                 .collect();
             doc.editor
-                .update(cx, |s, cx| s.apply_highlighter_fold_candidates(ranges, cx));
+                .update(cx, |s, cx| s.set_external_fold_candidates(ranges, cx));
+        }
+        if let Some(doc) = self.active_doc_mut() {
+            doc.folds_applied = true;
         }
     }
 
@@ -2108,26 +2218,23 @@ impl Workspace {
             Some(TabItem::Doc(d)) => {
                 let dirty = if d.dirty { "● " } else { "" };
                 match &d.path {
-                    Some(p) => format!(
-                        "{dirty}{}{} — {} — NotePad Pro",
-                        np_core::detect_environment(p)
-                            .map(|e| format!("[{}] ", e.badge()))
-                            .unwrap_or_default(),
-                        name_of(p),
-                        folder(p)
-                    ),
-                    None => format!("{dirty}Untitled — NotePad Pro"),
+                    // The environment shows as its coloured dot (tabs, sidebar,
+                    // path bar, title bar), not as a tag in the title.
+                    Some(p) => format!("{dirty}{} — {} — Sightframe", name_of(p), folder(p)),
+                    None => format!("{dirty}Untitled — Sightframe"),
                 }
             }
-            Some(TabItem::Compare(c)) => format!("Compare {} — NotePad Pro", c.file_name),
-            Some(TabItem::Iis(_)) => "IIS — NotePad Pro".to_string(),
-            Some(TabItem::Search(_)) => "Find in Folder — NotePad Pro".to_string(),
+            Some(TabItem::Compare(c)) => format!("Compare {} — Sightframe", c.file_name),
+            Some(TabItem::Iis(_)) => "IIS — Sightframe".to_string(),
+            Some(TabItem::IisSite { site, .. }) => format!("{} — IIS — Sightframe", self.site_title(site)),
+            Some(TabItem::Services(_)) => "Services — Sightframe".to_string(),
+            Some(TabItem::Search(_)) => "Find in Folder — Sightframe".to_string(),
             Some(TabItem::Log(l)) => format!(
-                "{} — {} (read-only) — NotePad Pro",
+                "{} — {} (read-only) — Sightframe",
                 name_of(&l.path),
                 folder(&l.path)
             ),
-            None => "NotePad Pro".into(),
+            None => "Sightframe".into(),
         };
         if title != self.window_title {
             window.set_window_title(&title);
@@ -2373,9 +2480,26 @@ impl Workspace {
     /// that a menu action arrives).
     fn probe_ui(spec: String, window: &mut Window, cx: &mut Context<Self>) {
         let handle = window.window_handle();
+        // A step may end in `@ms`: the wait before it (300 ms otherwise).
+        // `type:TEXT` types each character (75 ms apart); `wait` does nothing.
+        let mut steps: Vec<(String, u64)> = Vec::new();
+        for raw in spec.split('|').map(str::trim) {
+            let (body, delay) = match raw.rsplit_once('@') {
+                Some((b, d)) if d.parse::<u64>().is_ok() => (b, d.parse().unwrap_or(300)),
+                _ => (raw, 300),
+            };
+            match body.strip_prefix("type:") {
+                Some(text) => {
+                    for (i, ch) in text.chars().enumerate() {
+                        steps.push((format!("char:{ch}"), if i == 0 { delay } else { 75 }));
+                    }
+                }
+                None => steps.push((body.to_string(), delay)),
+            }
+        }
         cx.spawn(async move |this, cx| {
-            for step in spec.split('|').map(|s| s.trim().to_string()) {
-                cx.background_executor().timer(Duration::from_millis(300)).await;
+            for (step, delay) in steps {
+                cx.background_executor().timer(Duration::from_millis(delay)).await;
                 let _ = handle.update(cx, |_, window, cx| {
                     if let Some((x, y)) = step.strip_prefix("click:").and_then(|xy| xy.split_once(',')) {
                         let (Ok(x), Ok(y)) = (x.trim().parse::<f32>(), y.trim().parse::<f32>()) else {
@@ -2418,13 +2542,33 @@ impl Workspace {
                         if let Ok(k) = Keystroke::parse(key) {
                             window.dispatch_keystroke(k, cx);
                         }
+                    } else if let Some(ch) = step.strip_prefix("char:") {
+                        // As typed: the character itself (`!`, `.`, capitals).
+                        window.dispatch_keystroke(
+                            Keystroke {
+                                modifiers: Modifiers::default(),
+                                key: ch.to_lowercase(),
+                                key_char: Some(ch.to_string()),
+                            },
+                            cx,
+                        );
                     }
-                    println!("ui {step}");
+                    // Wall-clock time, to line recordings up with the steps.
+                    let ms = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map_or(0, |d| d.as_millis());
+                    println!("ui {step} epoch_ms={ms}");
                 });
             }
             cx.background_executor().timer(Duration::from_millis(300)).await;
-            let _ = this.update(cx, |_, cx| {
+            let _ = this.update(cx, |this, cx| {
                 println!("theme={}", if cx.theme().mode.is_dark() { "dark" } else { "light" });
+                if std::env::var_os("NOTEPADPRO_PROBE_PRINT_SOURCES").is_some() {
+                    println!("active={}", this.active_doc().map(|d| d.file_name()).unwrap_or_default());
+                    if let Some((m, _, _)) = &this.hover_issue {
+                        println!("hover_card={m:?}");
+                    }
+                }
                 Self::probe_finish(cx);
             });
         })
@@ -2468,6 +2612,24 @@ impl Workspace {
             None => cx.quit(),
         }
     }
+}
+
+/// `NOTEPADPRO_PROBE_FRAMES`: redraw `left` more frames, then print the
+/// average frame time since `start` and quit.
+fn probe_frames(left: u32, start: std::time::Instant, total: u32, window: &mut Window) {
+    if left == 0 {
+        println!("frame_ms={:.2}", start.elapsed().as_secs_f64() * 1000. / total as f64);
+        return;
+    }
+    window.refresh();
+    window.on_next_frame(move |window, _| probe_frames(left - 1, start, total, window));
+}
+
+/// Is the window the one the user works in? Background work slows down
+/// otherwise. Probe runs never take focus, so they count as in front unless
+/// `NOTEPADPRO_PROBE_BACKGROUND` asks to measure the background pace.
+pub(crate) fn in_front(window: &Window) -> bool {
+    window.is_window_active() || (probe_mode() && std::env::var_os("NOTEPADPRO_PROBE_BACKGROUND").is_none())
 }
 
 /// Benchmark mode (`NOTEPADPRO_STARTUP_PROBE`): measure, then quit, and
@@ -2534,9 +2696,19 @@ impl Render for Workspace {
                         "keys" => Panel::Keys,
                         "history" => Panel::History,
                         "iis" => Panel::Iis,
+                        "tree" => Panel::Tree,
                         _ => Panel::Health,
                     };
                     self.set_panel(Some(panel), cx);
+                    // NOTEPADPRO_PROBE_SOURCES: the Keys panel's "Across files" view.
+                    if std::env::var_os("NOTEPADPRO_PROBE_SOURCES").is_some() {
+                        self.keys_sources = true;
+                    }
+                }
+                // NOTEPADPRO_PROBE_PRINT_SOURCES: print the active file's
+                // problems, hover notes and cross-file rows.
+                if std::env::var_os("NOTEPADPRO_PROBE_PRINT_SOURCES").is_some() {
+                    crate::sources_ui::probe_print(self);
                 }
                 let keyboard = crate::keyboard_state(window);
                 if !keyboard.is_empty() {
@@ -2577,6 +2749,88 @@ impl Render for Workspace {
                         .detach();
                     }
                 }
+                // NOTEPADPRO_PROBE_GLOW=N: type N letters the way keys do
+                // (so the typing glow shows), one every 110 ms.
+                if let (Some(n), Some(TabItem::Doc(d))) = (
+                    std::env::var("NOTEPADPRO_PROBE_GLOW")
+                        .ok()
+                        .and_then(|v| v.parse::<usize>().ok()),
+                    self.tabs.get(self.active),
+                ) {
+                    let editor = d.editor.clone();
+                    let handle = window.window_handle();
+                    cx.spawn(async move |_, cx| {
+                        cx.background_executor().timer(Duration::from_millis(800)).await;
+                        for i in 0..n {
+                            let letter = "Crispy typing "[i % 14..].chars().next().unwrap_or('x');
+                            let _ = handle.update(cx, |_, window, cx| {
+                                editor.update(cx, |s, cx| {
+                                    use gpui_kit::EntityInputHandler as _;
+                                    s.replace_text_in_range(None, &letter.to_string(), window, cx);
+                                });
+                            });
+                            cx.background_executor().timer(Duration::from_millis(110)).await;
+                        }
+                        println!("glow_typed={n}");
+                    })
+                    .detach();
+                }
+                // NOTEPADPRO_PROBE_FOLDS=LINE: once analysed, type a letter
+                // and then Enter at the end of LINE (0-based) and print the
+                // editor's fold range count before, after each, and once
+                // re-analysed.
+                if let (Some(line), Some(TabItem::Doc(d))) = (
+                    std::env::var("NOTEPADPRO_PROBE_FOLDS")
+                        .ok()
+                        .and_then(|v| v.parse::<usize>().ok()),
+                    self.tabs.get(self.active),
+                ) {
+                    let editor = d.editor.clone();
+                    let handle = window.window_handle();
+                    cx.spawn(async move |_, cx| {
+                        let wait = cx.background_executor().clone();
+                        wait.timer(Duration::from_millis(1500)).await;
+                        let mut counts = Vec::new();
+                        let count = |cx: &mut AsyncApp| {
+                            cx.update(|cx| editor.read(cx).fold_candidates().len())
+                        };
+                        counts.push(count(cx));
+                        for text in ["x", "\n"] {
+                            let _ = handle.update(cx, |_, window, cx| {
+                                editor.update(cx, |s, cx| {
+                                    use gpui_kit::EntityInputHandler as _;
+                                    use gpui_kit::component::input::RopeExt as _;
+                                    let end = s.text().line_end_offset(line);
+                                    s.replace_text_in_range(Some(end..end), text, window, cx);
+                                });
+                            });
+                            counts.push(count(cx));
+                        }
+                        wait.timer(Duration::from_millis(1500)).await;
+                        counts.push(count(cx));
+                        println!("folds={counts:?}");
+                    })
+                    .detach();
+                }
+                // NOTEPADPRO_PROBE_CARET=TEXT: put the caret on TEXT in the
+                // active file (the path bar follows it).
+                if let (Ok(needle), Some(TabItem::Doc(d))) =
+                    (std::env::var("NOTEPADPRO_PROBE_CARET"), self.tabs.get(self.active))
+                {
+                    let text = d.text(cx);
+                    if let Some(at) = text.find(&needle) {
+                        d.editor.update(cx, |s, cx| s.set_selected_range(at + 1..at + 1, cx));
+                    }
+                }
+                if std::env::var_os("NOTEPADPRO_PROBE_LAUNCHER").is_some() {
+                    self.open_launcher(window, cx);
+                }
+                if std::env::var_os("NOTEPADPRO_PROBE_CHEATS").is_some() {
+                    self.webconfig_cheatsheet(window, cx);
+                }
+                if let Ok(spec) = std::env::var("NOTEPADPRO_PROBE_COMPARE") {
+                    self.probe_compare(&spec, window, cx);
+                }
                 if std::env::var_os("NOTEPADPRO_PROBE_BIDI").is_some() {
                     crate::probe_bidi::run(window, cx);
                 }
@@ -2597,6 +2851,16 @@ impl Render for Workspace {
                     .detach();
                 }
                 let edit = std::env::var_os("NOTEPADPRO_PROBE_EDIT").is_some();
+                // NOTEPADPRO_PROBE_FRAMES=N: 1 s after ready, draw N frames
+                // back to back and print the average time per frame (what
+                // every keystroke and scroll pays).
+                if let Some(n) = std::env::var("NOTEPADPRO_PROBE_FRAMES").ok().and_then(|n| n.parse::<u32>().ok()) {
+                    cx.spawn_in(window, async move |_, cx| {
+                        cx.background_executor().timer(Duration::from_millis(1000)).await;
+                        let _ = cx.update(|window, _| probe_frames(n, std::time::Instant::now(), n, window));
+                    })
+                    .detach();
+                }
                 if let (true, Some(TabItem::Doc(_))) = (edit, self.tabs.get(self.active)) {
                     // Type 1 s after ready: a keystroke during the app's own
                     // startup work (first frames, fonts) is slower and would
@@ -2629,6 +2893,14 @@ impl Render for Workspace {
                     let (folder, query) = spec.split_once('|').unwrap_or((spec.as_str(), ""));
                     self.open_folder_search(Some(PathBuf::from(folder)), window, cx);
                     self.probe_folder_search(query.to_string(), window, cx);
+                } else if let Ok(spec) = std::env::var("NOTEPADPRO_PROBE_SERVICES") {
+                    // The Services tab (demo data): `name[:diagnose|:run|:new]`.
+                    self.probe_services(spec, window, cx);
+                    cx.spawn_in(window, async move |this, cx| {
+                        cx.background_executor().timer(Duration::from_millis(900)).await;
+                        let _ = this.update(cx, |_, cx| Self::probe_finish(cx));
+                    })
+                    .detach();
                 } else if std::env::var_os("NOTEPADPRO_PROBE_IIS").is_some() {
                     // Open the IIS tab (demo data) and select a pool, for screenshots.
                     self.open_iis_manager(window, cx);
@@ -2642,11 +2914,27 @@ impl Render for Workspace {
                                 let sites = std::env::var("NOTEPADPRO_PROBE_IIS_VIEW").is_ok_and(|v| v == "sites");
                                 this.settings.iis_by_pool = !sites;
                                 this.settings.iis_show_folders = std::env::var_os("NOTEPADPRO_PROBE_IIS_FOLDERS").is_some();
+                                if let Ok(g) = std::env::var("NOTEPADPRO_PROBE_IIS_GROUP") {
+                                    this.settings.iis_group = g;
+                                }
                                 if let Some(v) = this.iis_view_mut() {
                                     v.selected = Some(pool.clone());
                                     if let Ok(site) = std::env::var("NOTEPADPRO_PROBE_IIS_SITE") {
                                         v.selected_site = Some(site);
                                     }
+                                    // _APP=<appcmd id, e.g. Api/>: open its panel.
+                                    if let Ok(app) = std::env::var("NOTEPADPRO_PROBE_IIS_APP") {
+                                        v.selected_app = Some(app);
+                                    }
+                                }
+                                // _HISTORY=1: read the selected pool's events (the panel's
+                                // Recent events button); _REPORT=<app id>: copy the report.
+                                this.iis_sample_now(cx);
+                                if std::env::var_os("NOTEPADPRO_PROBE_IIS_HISTORY").is_some() {
+                                    this.iis_pool_history(pool.clone(), cx);
+                                }
+                                if let Ok(app) = std::env::var("NOTEPADPRO_PROBE_IIS_REPORT") {
+                                    this.iis_security_report(app, window, cx);
                                 }
                                 // NOTEPADPRO_PROBE_IIS_STOP=1: stop it, without asking, so
                                 // only on demo data (never a real server's pool).
@@ -2681,6 +2969,26 @@ impl Render for Workspace {
                     } else {
                         Self::probe_finish(cx);
                     }
+                } else if let Ok(spec) = std::env::var("NOTEPADPRO_PROBE_NLOG") {
+                    // Edit ▸ NLog Targets… (see nlog_ui::probe_drive).
+                    self.edit_nlog_targets(window, cx);
+                    cx.spawn_in(window, async move |this, cx| {
+                        cx.background_executor().timer(Duration::from_millis(400)).await;
+                        let _ = cx.update(|window, cx| crate::nlog_ui::probe_drive(&spec, window, cx));
+                        cx.background_executor().timer(Duration::from_millis(300)).await;
+                        let _ = this.update(cx, |this, cx| {
+                            if let Some(d) = this.active_doc() {
+                                let t = d.text(cx);
+                                let disk = std::fs::read_to_string(d.path.clone().unwrap_or_default()).unwrap_or_default();
+                                println!("nlog_changed={}", t != disk);
+                                for l in t.lines().filter(|l| !disk.contains(*l)) {
+                                    println!("nlog_new_line {}", l.trim());
+                                }
+                            }
+                            Self::probe_finish(cx);
+                        });
+                    })
+                    .detach();
                 } else if let Ok(path) = std::env::var("NOTEPADPRO_PROBE_CONNSTR") {
                     // Open the connection-string editor (see connstr_ui::probe_drive).
                     // `add:<saved name>`: add one from the library instead.
@@ -2747,6 +3055,7 @@ impl Render for Workspace {
         self.sync_wrap(window, cx);
         self.rebuild_editors(window, cx);
         self.sync_folds(cx);
+        crate::json_snippets::sync(self, window, cx);
         self.sync_keys(cx);
         self.alert_deletions(window, cx);
         // The go-to bar is transient: clicking elsewhere dismisses it.
@@ -2842,17 +3151,98 @@ impl Render for Workspace {
                 let now = this.settings.effective_wrap(this.auto_wrap(window, cx));
                 this.set_wrap(Some(!now), cx);
             }))
+            .on_action(cx.listener(|this, _: &ToggleTypingGlow, window, cx| {
+                this.settings.typing_glow = !this.settings.typing_glow;
+                this.settings.save();
+                cx.set_global(gpui_base::input::TypingGlow(this.settings.typing_glow));
+                let msg = match (this.settings.typing_glow, cx.reduce_motion()) {
+                    (true, false) => "Typing glow on",
+                    (true, true) => {
+                        "Typing glow on, but it won't show: animations are turned off in the system settings"
+                    }
+                    (false, _) => "Typing glow off",
+                };
+                this.notify_info(msg, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &TogglePathBarKeys, window, cx| {
+                this.settings.path_bar_keys = !this.settings.path_bar_keys;
+                this.settings.save();
+                if this.settings.path_bar_keys {
+                    let ids: Vec<u64> = this
+                        .tabs
+                        .iter()
+                        .filter_map(|t| match t {
+                            TabItem::Doc(d) => Some(d.id),
+                            _ => None,
+                        })
+                        .collect();
+                    for id in ids {
+                        this.schedule_analyze(id, false, cx);
+                    }
+                } else {
+                    // Off: the outlines are not kept either.
+                    for t in &mut this.tabs {
+                        if let TabItem::Doc(d) = t {
+                            d.outline = None;
+                        }
+                    }
+                }
+                let msg = if this.settings.path_bar_keys { "Path bar shows the key at the caret" } else { "Path bar shows the file only" };
+                this.notify_info(msg, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &ToggleJsonSnippets, window, cx| {
+                this.settings.json_snippets = !this.settings.json_snippets;
+                this.settings.save();
+                let msg = if this.settings.json_snippets {
+                    "JSON Tab snippets on: Tab after a comma starts the next key, Tab in a key jumps to its value"
+                } else {
+                    "JSON Tab snippets off: Tab indents"
+                };
+                this.notify_info(msg, window, cx);
+                cx.notify();
+            }))
+            .on_action(cx.listener(|this, _: &OpenLauncher, window, cx| this.open_launcher(window, cx)))
+            .on_action(cx.listener(|this, _: &ShowAbout, window, cx| this.about_dialog(window, cx)))
+            .on_action(cx.listener(|this, _: &ToggleReadOnly, window, cx| {
+                this.settings.read_only = !this.settings.read_only;
+                this.settings.save();
+                let msg = if this.settings.read_only {
+                    "Read-Only Mode on: IIS pools, sites and Windows services can be looked at, not started, stopped, changed or deployed to"
+                } else {
+                    "Read-Only Mode off: changes ask first, as before"
+                };
+                this.notify_info(msg, window, cx);
+                cx.notify();
+            }))
+            .on_action(cx.listener(|this, _: &ShowWebConfigCommands, window, cx| {
+                this.webconfig_cheatsheet(window, cx)
+            }))
+            .on_action(cx.listener(|this, _: &ToggleWebConfigCommands, window, cx| {
+                this.settings.webconfig_commands = !this.settings.webconfig_commands;
+                this.settings.save();
+                let msg = if this.settings.webconfig_commands {
+                    "web.config commands on: type . on a line of its own for the list (.put, .https, .spa, …)"
+                } else {
+                    "web.config commands off"
+                };
+                this.notify_info(msg, window, cx);
+                cx.notify();
+            }))
             .on_action(cx.listener(|this, _: &ToggleSidebar, _, cx| this.toggle_sidebar(cx)))
             .on_action(
                 cx.listener(|this, _: &ShowHealth, _, cx| this.toggle_panel(Panel::Health, cx)),
             )
             .on_action(cx.listener(|this, _: &ShowKeys, _, cx| this.toggle_panel(Panel::Keys, cx)))
+            .on_action(cx.listener(|this, _: &ShowTree, _, cx| this.toggle_panel(Panel::Tree, cx)))
             .on_action(
                 cx.listener(|this, _: &ShowHistory, _, cx| this.toggle_panel(Panel::History, cx)),
             )
-            .on_action(cx.listener(|this, _: &ShowIis, _, cx| this.toggle_panel(Panel::Iis, cx)))
+            // Log folders are checked in the IIS tab, under each application.
+            .on_action(cx.listener(|this, _: &ShowIis, window, cx| this.open_iis_manager(window, cx)))
             .on_action(cx.listener(|this, _: &OpenIisManager, window, cx| this.open_iis_manager(window, cx)))
+            .on_action(cx.listener(|this, _: &OpenServices, window, cx| this.open_services(window, cx)))
             .on_action(cx.listener(|this, _: &FindInFolder, window, cx| this.open_folder_search(None, window, cx)))
+            .on_action(cx.listener(|this, _: &EditNlogTargets, window, cx| this.edit_nlog_targets(window, cx)))
             .on_action(cx.listener(|this, _: &EditConnectionString, window, cx| {
                 this.edit_connection_string(None, window, cx)
             }))
@@ -2884,6 +3274,15 @@ impl Render for Workspace {
             }))
             .on_action(cx.listener(|this, _: &CompareWithTab, window, cx| {
                 this.compare_with_tab_dialog(window, cx)
+            }))
+            .on_action(cx.listener(|this, _: &CompareSectionWith, window, cx| {
+                this.compare_section_dialog(window, cx)
+            }))
+            .on_action(cx.listener(|this, _: &SelectBlockForCompare, window, cx| {
+                this.pick_block(window, cx)
+            }))
+            .on_action(cx.listener(|this, _: &CompareWithSelectedBlock, window, cx| {
+                this.compare_with_picked(window, cx)
             }))
             .on_action(cx.listener(|this, _: &CopyPath, window, cx| this.copy_path(window, cx)))
             .on_action(cx.listener(|this, _: &RevealInFolder, _, cx| this.reveal(cx)))

@@ -7,7 +7,10 @@
 
 mod change;
 mod parse;
+pub mod events;
+pub mod probe;
 pub mod run;
+pub mod workers;
 
 pub use change::{Change, PoolSettings, idle_label, minutes_timespan, recycle_label, script, timespan_minutes};
 

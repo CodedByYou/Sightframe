@@ -1,0 +1,1 @@
+{"targets":{".NETCoreApp,Version=v8.0":{"Contoso.Worker/1.0.0":{"dependencies":{"Microsoft.Extensions.Hosting.WindowsServices":"8.0.0"}},"Microsoft.Extensions.Hosting.WindowsServices/8.0.0":{}}}}

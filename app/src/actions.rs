@@ -26,15 +26,26 @@ actions!(
         MinifyDocument,
         GoToLine,
         ToggleWordWrap,
+        ToggleTypingGlow,
+        TogglePathBarKeys,
+        ToggleJsonSnippets,
+        ToggleWebConfigCommands,
+        ShowWebConfigCommands,
+        ToggleReadOnly,
+        OpenLauncher,
+        ShowAbout,
         ShowHealth,
         ShowKeys,
+        ShowTree,
         ShowHistory,
         ShowIis,
         OpenIisManager,
+        OpenServices,
         FindInFolder,
         EditConnectionString,
         AddConnectionString,
         SavedConnections,
+        EditNlogTargets,
         QuickFix,
         ShowChanges,
         TrackFolder,
@@ -55,6 +66,9 @@ actions!(
         CompareWithFile,
         CompareWithSaved,
         CompareWithTab,
+        CompareSectionWith,
+        SelectBlockForCompare,
+        CompareWithSelectedBlock,
         CopyPath,
         RevealInFolder,
         ToggleTheme,
@@ -123,8 +137,16 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("ctrl-g", GoToLine, input),
         KeyBinding::new("alt-z", ToggleWordWrap, ws),
         KeyBinding::new("alt-z", ToggleWordWrap, input),
+        // Hidden: not in any menu.
+        KeyBinding::new(k("secondary-shift-p"), OpenLauncher, ws),
+        KeyBinding::new(k("secondary-shift-p"), OpenLauncher, input),
+        KeyBinding::new("f1", OpenLauncher, ws),
+        KeyBinding::new("f1", OpenLauncher, input),
+        KeyBinding::new(k("secondary-alt-shift-g"), ToggleTypingGlow, ws),
+        KeyBinding::new(k("secondary-alt-shift-g"), ToggleTypingGlow, input),
         KeyBinding::new(k("secondary-shift-m"), ShowHealth, ws),
         KeyBinding::new(k("secondary-shift-o"), ShowKeys, ws),
+        KeyBinding::new(k("secondary-shift-j"), ShowTree, ws),
         KeyBinding::new(k("secondary-shift-y"), ShowHistory, ws),
         KeyBinding::new(k("secondary-shift-i"), ShowIis, ws),
         KeyBinding::new(k("secondary-shift-k"), ShowChanges, ws),
@@ -197,16 +219,21 @@ pub fn menus(windows: bool) -> Vec<Menu> {
         MenuItem::action("Close Tab", CloseTab),
     ];
     let mut view = vec![
+        MenuItem::action("Command Launcher\u{2026}", OpenLauncher),
+        MenuItem::separator(),
         MenuItem::action("Open Files Sidebar", ToggleSidebar),
         MenuItem::action("Zoom In", ZoomIn),
         MenuItem::action("Zoom Out", ZoomOut),
         MenuItem::action("Actual Size", ZoomReset),
+        MenuItem::action("Toggle Keys in Path Bar", TogglePathBarKeys),
+        MenuItem::action("Toggle Read-Only Mode (IIS and services)", ToggleReadOnly),
         MenuItem::separator(),
         MenuItem::action("Health", ShowHealth),
         MenuItem::action("Keys", ShowKeys),
+        MenuItem::action("Tree", ShowTree),
         MenuItem::action("History", ShowHistory),
-        MenuItem::action("IIS Check", ShowIis),
         MenuItem::action("IIS Pools and Sites", OpenIisManager),
+        MenuItem::action("Windows Services", OpenServices),
         MenuItem::action("Changes (tracked folder)", ShowChanges),
         MenuItem::action("Hide Panel", HidePanel),
         MenuItem::separator(),
@@ -232,16 +259,18 @@ pub fn menus(windows: bool) -> Vec<Menu> {
         view.push(MenuItem::separator());
         view.extend(theme);
     } else {
-        let mut app: Vec<MenuItem> = theme.into();
+        let mut app: Vec<MenuItem> = vec![MenuItem::action("About Sightframe", ShowAbout), MenuItem::separator()];
+        app.extend(theme);
         app.push(MenuItem::separator());
         app.extend(system());
         app.extend([
             MenuItem::separator(),
-            MenuItem::action("Quit NotePad Pro", Quit),
+            MenuItem::action("Quit Sightframe", Quit),
         ]);
-        menus.push(Menu::new("NotePad Pro").items(app));
+        menus.push(Menu::new("Sightframe").items(app));
     }
     menus.push(Menu::new("File").items(file));
+    let help = windows.then(|| Menu::new("Help").items([MenuItem::action("About Sightframe", ShowAbout)]));
     menus.push(Menu::new("Edit").items([
         MenuItem::action("Find", Find),
         MenuItem::action("Find and Replace", FindReplace),
@@ -255,6 +284,8 @@ pub fn menus(windows: bool) -> Vec<Menu> {
         MenuItem::action("Edit Connection String…", EditConnectionString),
         MenuItem::action("Add Connection String…", AddConnectionString),
         MenuItem::action("Saved Connection Strings…", SavedConnections),
+        MenuItem::separator(),
+        MenuItem::action("NLog Targets…", EditNlogTargets),
     ]));
     menus.push(Menu::new("Format").items([
         MenuItem::action("Format Document", FormatDocument),
@@ -266,11 +297,18 @@ pub fn menus(windows: bool) -> Vec<Menu> {
         MenuItem::action("Unfold All", UnfoldAll),
         MenuItem::separator(),
         MenuItem::action("Toggle Word Wrap", ToggleWordWrap),
+        MenuItem::action("Toggle JSON Tab Snippets", ToggleJsonSnippets),
+        MenuItem::action("web.config Commands\u{2026}", ShowWebConfigCommands),
+        MenuItem::action("Toggle web.config Commands", ToggleWebConfigCommands),
     ]));
     menus.push(Menu::new("Compare").items([
         MenuItem::action("Compare with File…", CompareWithFile),
         MenuItem::action("Compare with Open Tab…", CompareWithTab),
         MenuItem::action("Compare with Saved Version", CompareWithSaved),
+        MenuItem::separator(),
+        MenuItem::action("Compare Section With\u{2026}", CompareSectionWith),
+        MenuItem::action("Select Block for Compare", SelectBlockForCompare),
+        MenuItem::action("Compare with Selected Block", CompareWithSelectedBlock),
         MenuItem::separator(),
         MenuItem::action("Take Snapshot…", TakeSnapshot),
     ]));
@@ -278,6 +316,7 @@ pub fn menus(windows: bool) -> Vec<Menu> {
     if windows {
         menus.push(Menu::new("Tools").items(system()));
     }
+    menus.extend(help);
     menus
 }
 

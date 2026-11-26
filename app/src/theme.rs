@@ -1,11 +1,11 @@
-//! Themes: NotePad Pro's own light/dark pair (the default, following the
+//! Themes: Sightframe's own light/dark pair (the default, following the
 //! system), plus bundled colour schemes. See `themes/NOTICE.md` for credits.
 
 use gpui_kit::component::{Theme, ThemeMode, ThemeRegistry};
 use gpui_kit::*;
 
-pub const DEFAULT_LIGHT: &str = "NotePad Pro Light";
-pub const DEFAULT_DARK: &str = "NotePad Pro Dark";
+pub const DEFAULT_LIGHT: &str = "Sightframe Light";
+pub const DEFAULT_DARK: &str = "Sightframe Dark";
 
 const BUNDLED: [&str; 8] = [
     include_str!("../themes/notepadpro.json"),

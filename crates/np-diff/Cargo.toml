@@ -7,5 +7,5 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
-similar = { workspace = true }
+similar = { workspace = true, features = ["unicode"] }
 np-formats = { workspace = true }

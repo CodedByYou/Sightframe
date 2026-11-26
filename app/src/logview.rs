@@ -38,6 +38,13 @@ pub const EDIT_LIMIT_BYTES: u64 = 64 * 1024 * 1024;
 pub const LARGE_LOG_BYTES: u64 = 8 * 1024 * 1024;
 /// Search stops collecting after this many matching lines.
 const MAX_HITS: usize = 5_000_000;
+/// Hits whose match, far along a long line, gets a window of text around
+/// it (each reads that line up to the match, in the background).
+const MATCH_WINDOWS: usize = 200;
+/// Bytes shown ahead of such a match (so it is near the row's start) and
+/// after it.
+const MATCH_BEFORE: usize = 80;
+const MATCH_AFTER: usize = 2000;
 /// Lines copied to an editor tab by "Open lines in editor".
 const EXTRACT_LINES: usize = 20_000;
 
@@ -57,11 +64,43 @@ fn looks_binary(path: &Path) -> bool {
     head.contains(&0)
 }
 
+/// A line longer than this goes to the viewer: the editor lays out (and
+/// colours) a visible line whole, every frame, so one 40 MB line of minified
+/// JSON took 2.5 GB there. The viewer shows its first 16 KB.
+pub const LONG_LINE_BYTES: u64 = 1 << 20;
+
 pub fn should_open_as_large(path: &Path, len: u64) -> bool {
     let is_log = path
         .extension()
         .is_some_and(|e| e.eq_ignore_ascii_case("log") || e.eq_ignore_ascii_case("txt"));
-    len > LARGE_FILE_BYTES || (is_log && len > LARGE_LOG_BYTES)
+    len > LARGE_FILE_BYTES || (is_log && len > LARGE_LOG_BYTES) || (len > LONG_LINE_BYTES && has_long_line(path))
+}
+
+/// Whether the file has a line longer than [`LONG_LINE_BYTES`]: read in
+/// 1 MB pieces, stopping at the first such line.
+fn has_long_line(path: &Path) -> bool {
+    use std::io::Read;
+    let Ok(mut f) = std::fs::File::open(path) else { return false };
+    let mut buf = vec![0u8; 1 << 20];
+    let mut run: u64 = 0;
+    loop {
+        let n = match f.read(&mut buf) {
+            Ok(0) | Err(_) => return false,
+            Ok(n) => n,
+        };
+        let mut last = 0;
+        for (i, _) in buf[..n].iter().enumerate().filter(|(_, b)| **b == b'\n') {
+            if run + (i - last) as u64 > LONG_LINE_BYTES {
+                return true;
+            }
+            run = 0;
+            last = i + 1;
+        }
+        run += (n - last) as u64;
+        if run > LONG_LINE_BYTES {
+            return true;
+        }
+    }
 }
 
 pub struct LogView {
@@ -75,6 +114,9 @@ pub struct LogView {
     pub case_sensitive: bool,
     /// Matching line numbers of the last search (sorted).
     pub hits: Arc<Vec<u64>>,
+    /// For hits on lines longer than a row shows, with the match past what
+    /// is shown: the text around the match, shown instead.
+    pub windows: Arc<std::collections::HashMap<u64, String>>,
     pub hit_cursor: Option<usize>,
     pub only_matching: bool,
     pub searching: bool,
@@ -200,6 +242,7 @@ impl Workspace {
             regex: false,
             case_sensitive: false,
             hits: Arc::new(Vec::new()),
+            windows: Arc::new(std::collections::HashMap::new()),
             hit_cursor: None,
             only_matching: false,
             searching: false,
@@ -300,6 +343,7 @@ impl Workspace {
                         v.searching = false;
                         v.only_matching = false;
                         v.hits = Arc::new(Vec::new());
+                        v.windows = Arc::new(std::collections::HashMap::new());
                         v.hit_cursor = None;
                         v.bookmarks.clear();
                         v.selected = None;
@@ -353,6 +397,7 @@ impl Workspace {
         view.cancel.store(true, Ordering::Relaxed);
         if query.pattern.is_empty() {
             view.hits = Arc::new(Vec::new());
+            view.windows = Arc::new(std::collections::HashMap::new());
             view.only_matching = false;
             view.search_error = None;
             view.set_last_pattern(None);
@@ -393,8 +438,20 @@ impl Workspace {
                 })
             };
             let c = cancel.clone();
-            let hits = cx
-                .background_spawn(async move { file.search_regex(&re, MAX_HITS, &c, &scanned) })
+            let (hits, windows) = cx
+                .background_spawn(async move {
+                    let hits = file.search_regex(&re, MAX_HITS, &c, &scanned);
+                    // Where the match is, for the first hits on long lines.
+                    let mut windows = std::collections::HashMap::new();
+                    if let Ok(h) = &hits {
+                        for &line in h.iter().take(MATCH_WINDOWS) {
+                            if let Ok(Some(w)) = file.match_window(line, &re, MATCH_BEFORE, MATCH_AFTER, &c) {
+                                windows.insert(line, w);
+                            }
+                        }
+                    }
+                    (hits, windows)
+                })
                 .await;
             cancel.store(true, Ordering::Relaxed); // stops the ticker
             drop(ticker);
@@ -405,6 +462,7 @@ impl Workspace {
                 }
                 // Finished, or stopped with Stop: show what was found.
                 v.searching = false;
+                v.windows = Arc::new(windows);
                 match hits {
                     Ok(h) => {
                         let from = v.selected.unwrap_or(0);
@@ -871,6 +929,7 @@ pub fn render_log(
     let rows = v.rows();
     let file = v.file.clone();
     let hits = v.hits.clone();
+    let windows = v.windows.clone();
     let only = v.only_matching;
     let selected = v.selected;
     let digits = total_lines.max(1).to_string().len();
@@ -912,6 +971,8 @@ pub fn render_log(
         lines
             .into_iter()
             .map(|(line, text)| {
+                // A hit far along a long line: show the text around it.
+                let text = windows.get(&line).cloned().unwrap_or(text);
                 let level = {
                     let up = text.get(..text.len().min(200)).unwrap_or("");
                     if up.contains("ERR")
@@ -1008,4 +1069,18 @@ pub fn render_log(
             list.into_any_element()
         }))
         .into_any_element()
+}
+
+#[cfg(test)]
+mod long_line_tests {
+    #[test]
+    fn a_long_line_opens_in_the_viewer() {
+        let dir = tempfile::tempdir().unwrap();
+        let one = dir.path().join("min.json");
+        std::fs::write(&one, format!("[{}1]", "1,".repeat(700_000))).unwrap();
+        assert!(super::should_open_as_large(&one, std::fs::metadata(&one).unwrap().len()));
+        let lines = dir.path().join("lines.json");
+        std::fs::write(&lines, format!("[{}1]", "1,\n".repeat(700_000))).unwrap();
+        assert!(!super::should_open_as_large(&lines, std::fs::metadata(&lines).unwrap().len()));
+    }
 }

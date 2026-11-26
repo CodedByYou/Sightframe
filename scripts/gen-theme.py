@@ -101,8 +101,8 @@ dark = dict(
 )
 doc = {
   "$schema": "https://github.com/longbridge/gpui-kit/raw/refs/heads/main/.theme-schema.json",
-  "name": "NotePad Pro", "author": "NotePad Pro",
-  "themes": [theme("NotePad Pro Light", "light", light), theme("NotePad Pro Dark", "dark", dark)],
+  "name": "Sightframe", "author": "Sightframe",
+  "themes": [theme("Sightframe Light", "light", light), theme("Sightframe Dark", "dark", dark)],
 }
 json.dump(doc, open(sys.argv[1], "w"), indent=2)
 print("ok")

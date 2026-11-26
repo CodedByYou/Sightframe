@@ -8,7 +8,8 @@ publish.workspace = true
 
 [dependencies]
 np-formats = { workspace = true }
+np-services = { workspace = true }
 quick-xml = { workspace = true }
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61", features = ["Win32_UI_Shell", "Win32_UI_WindowsAndMessaging", "Win32_Foundation", "Win32_System_Registry"] }
+windows-sys = { version = "0.61", features = ["Win32_UI_Shell", "Win32_UI_WindowsAndMessaging", "Win32_Foundation", "Win32_System_Registry", "Wdk_System_SystemInformation", "Win32_System_WindowsProgramming"] }

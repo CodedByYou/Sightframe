@@ -44,6 +44,22 @@ pub struct Settings {
     /// IIS sites the user named or tagged (site names are often unhelpful),
     /// by site name. Only in this app's settings; IIS is not changed.
     pub iis_sites: std::collections::BTreeMap<String, SiteNote>,
+    /// IIS site list grouping: "none", "env", "tag", "pool" or "domain".
+    pub iis_group: String,
+    /// Groups folded in the site list ("env:Production", "tag:payments").
+    pub iis_folded: std::collections::BTreeSet<String>,
+    /// Hidden: typed letters glow (no menu item; Ctrl+Alt+Shift+G, or
+    /// Cmd+Alt+Shift+G on macOS, switches it).
+    pub typing_glow: bool,
+    /// The path bar shows the key or element at the caret (View menu).
+    pub path_bar_keys: bool,
+    /// Tab starts the next JSON key or jumps to its value (Edit menu).
+    pub json_snippets: bool,
+    /// `.put` and the other web.config commands (Edit menu).
+    pub webconfig_commands: bool,
+    /// Read-Only Mode (View menu): nothing in IIS or Windows services is
+    /// started, stopped, changed or deployed from Sightframe.
+    pub read_only: bool,
 }
 
 /// A friendlier name and tags for an IIS site.
@@ -72,6 +88,13 @@ impl Default for Settings {
             iis_by_pool: false,
             iis_show_folders: false,
             iis_sites: Default::default(),
+            iis_group: "env".into(),
+            iis_folded: Default::default(),
+            typing_glow: false,
+            path_bar_keys: true,
+            json_snippets: true,
+            webconfig_commands: true,
+            read_only: false,
         }
     }
 }
@@ -82,10 +105,34 @@ fn file() -> Option<PathBuf> {
 
 impl Settings {
     pub fn load() -> Self {
-        file()
-            .and_then(|f| std::fs::read(f).ok())
-            .and_then(|b| serde_json::from_slice(&b).ok())
-            .unwrap_or_default()
+        let Some(f) = file() else {
+            return Self::default();
+        };
+        let Ok(bytes) = std::fs::read(&f) else {
+            return Self::default();
+        };
+        // Editors on Windows (PowerShell 5.1's Set-Content, Notepad) may add
+        // a UTF-8 BOM.
+        let json = bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(&bytes);
+        match serde_json::from_slice::<Self>(json) {
+            Ok(mut s) => {
+                // Themes chosen before the rename.
+                if let Some(t) = s.theme.as_mut()
+                    && let Some(rest) = t.strip_prefix("NotePad Pro")
+                {
+                    *t = format!("Sightframe{rest}");
+                }
+                s
+            }
+            Err(_) => {
+                // Unreadable: keep a copy before the next save replaces it,
+                // so the folders and site notes in it aren't lost.
+                if !crate::workspace::probe_mode() {
+                    let _ = std::fs::copy(&f, f.with_file_name("settings-unreadable.json"));
+                }
+                Self::default()
+            }
+        }
     }
 
     pub fn save(&self) {

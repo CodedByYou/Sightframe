@@ -27,6 +27,8 @@ pub enum Panel {
     History,
     Iis,
     Changes,
+    /// The file's keys or elements as a tree (`tree_ui`).
+    Tree,
 }
 
 impl Panel {
@@ -37,6 +39,7 @@ impl Panel {
             Panel::History => "History",
             Panel::Iis => "IIS check",
             Panel::Changes => "Changes",
+            Panel::Tree => "Tree",
         }
     }
 }
@@ -79,6 +82,7 @@ pub fn render_panel(
         Panel::History => render_history(ws, cx),
         Panel::Iis => render_iis(ws, cx),
         Panel::Changes => crate::track_ui::render_changes_panel(ws, cx),
+        Panel::Tree => crate::tree_ui::render(ws, cx),
     };
 
     v_flex()
@@ -174,6 +178,26 @@ fn render_health(ws: &Workspace, cx: &mut Context<Workspace>) -> AnyElement {
                 .on_click(|_, window, cx| {
                     window.dispatch_action(Box::new(crate::actions::FormatDocument), cx)
                 }),
+        )
+        // NLog.config: its targets' fields.
+        .when(
+            doc.kind == FileKind::Xml
+                && doc.path.as_deref().and_then(|p| p.file_name()).is_some_and(|n| {
+                    let n = n.to_string_lossy().to_ascii_lowercase();
+                    n.starts_with("nlog") && n.ends_with(".config")
+                }),
+            |el| {
+                el.child(
+                    Button::new("h-nlog")
+                        .label("NLog targets…")
+                        .small()
+                        .ghost()
+                        .tooltip("See what each target writes and add missing fields (exception, request, server…)")
+                        .on_click(|_, window, cx| {
+                            window.dispatch_action(Box::new(crate::actions::EditNlogTargets), cx)
+                        }),
+                )
+            },
         )
         .when(doc.kind == FileKind::Json, |el| {
             el.child(
@@ -329,6 +353,29 @@ fn render_keys(ws: &Workspace, _window: &mut Window, cx: &mut Context<Workspace>
     };
     if doc.kind == FileKind::Other {
         return empty("Keys are listed for JSON and XML files.", cx).into_any_element();
+    }
+    // "Across files": where values come from, instead of this file's keys.
+    if ws.keys_sources && ws.sources_view.as_ref().is_some_and(|v| !v.rows.is_empty()) {
+        return v_flex()
+            .size_full()
+            .child(
+                h_flex()
+                    .p_2()
+                    .gap_1()
+                    .border_b_1()
+                    .border_color(cx.theme().border)
+                    .children(crate::sources_ui::toggle(ws, cx))
+                    .child(div().flex_1())
+                    .child(
+                        Button::new("mask-src")
+                            .label(if ws.settings.mask_secrets { "Show secrets" } else { "Hide secrets" })
+                            .ghost()
+                            .xsmall()
+                            .on_click(cx.listener(|this, _, _, cx| this.toggle_mask(cx))),
+                    ),
+            )
+            .child(div().flex_1().min_h_0().child(crate::sources_ui::render(ws, cx)))
+            .into_any_element();
     }
     if doc.keys != crate::document::Keys::Built && !ws.keys_effective {
         return empty("Reading keys…", cx).into_any_element();
@@ -636,6 +683,7 @@ fn render_keys(ws: &Workspace, _window: &mut Window, cx: &mut Context<Workspace>
                 .border_b_1()
                 .border_color(theme.border)
                 .children(layer_bar)
+                .children(crate::sources_ui::toggle(ws, cx))
                 .when_some(layer_note, |el, n| el.child(div().text_xs().text_color(theme.danger).child(n)))
                 .child(Input::new(&ws.keys_filter).small().cleanable(true))
                 .child(
@@ -1127,6 +1175,21 @@ pub fn render_compare(
                     })
                 })),
         );
+    // A nested section (from Compare Section With…) is not among the
+    // top-level ones: show it as its own selected chip, full path.
+    if let Some(cur) = c.section.as_deref().filter(|cur| !c.sections.iter().any(|s| s.eq_ignore_ascii_case(cur))) {
+        sections = sections.child(
+            Button::new("sec-nested")
+                // Without the root element, like the top-level chips.
+                .label(match c.kind {
+                    np_core::FileKind::Xml => cur.split_once('/').map_or(cur, |(_, rest)| rest).to_string(),
+                    _ => cur.to_string(),
+                })
+                .xsmall()
+                .ghost()
+                .selected(true),
+        );
+    }
     for (i, s) in c.sections.iter().enumerate() {
         let name = s.clone();
         let label = s.rsplit('/').next().unwrap_or(s).to_string();
@@ -1135,7 +1198,7 @@ pub fn render_compare(
                 .label(label)
                 .xsmall()
                 .ghost()
-                .selected(c.section.as_deref() == Some(s.as_str()))
+                .selected(c.section.as_deref().is_some_and(|x| x.eq_ignore_ascii_case(s)))
                 .on_click(cx.listener(move |this, _, _, cx| {
                     let name = name.clone();
                     this.with_compare(id, cx, move |c, s, cx| {
@@ -1185,6 +1248,17 @@ pub fn render_compare(
                         .on_click(cx.listener(|this, _, _, cx| this.toggle_mask(cx))),
                 )
                 .child(
+                    Button::new("cmp-wrap")
+                        .label("Wrap")
+                        .xsmall()
+                        .ghost()
+                        .selected(c.wrap)
+                        .tooltip("Wrap long lines instead of scrolling sideways")
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.with_compare(id, cx, |c, _, _| c.wrap = !c.wrap)
+                        })),
+                )
+                .child(
                     Button::new("cmp-split")
                         .label("Side by side")
                         .xsmall()
@@ -1222,7 +1296,9 @@ pub fn render_compare(
 
     let keys = render_changes(ws, c, mask, cx);
 
-    let body: AnyElement = if c.identical {
+    let body: AnyElement = if let Some(missing) = &c.missing {
+        empty(missing, cx).into_any_element()
+    } else if c.identical {
         empty(
             if c.section.is_some() {
                 "This section is identical on both sides."
@@ -1234,7 +1310,7 @@ pub fn render_compare(
         .into_any_element()
     } else if let Some(err) = &c.parse_error {
         empty(&format!("Could not build the diff view: {err}"), cx).into_any_element()
-    } else if let Some(diff) = c.diff_element() {
+    } else if let Some(diff) = c.diff_element(cx) {
         diff.into_any_element()
     } else {
         div().into_any_element()
@@ -1295,7 +1371,20 @@ fn render_changes(
         .map(|ch| ch.path().to_string())
         .collect();
 
-    let cell = |text: String, color: Option<Hsla>| {
+    // A value, with the words that changed marked (`db-a` → `db-b`: `a`, `b`).
+    let cell = |text: String, color: Option<Hsla>, runs: Vec<std::ops::Range<usize>>| {
+        let mark = color.map(|c| c.opacity(0.28));
+        let runs = if mark.is_some() { runs } else { Vec::new() };
+        let styled = StyledText::new(text).with_highlights(runs.into_iter().map(|r| {
+            (
+                r,
+                HighlightStyle {
+                    background_color: mark,
+                    font_weight: Some(FontWeight::BOLD),
+                    ..Default::default()
+                },
+            )
+        }));
         div()
             .flex_1()
             .min_w_0()
@@ -1304,7 +1393,7 @@ fn render_changes(
             .whitespace_nowrap()
             .font_family(theme.mono_font_family.clone())
             .when_some(color, |d, c| d.text_color(c))
-            .child(text)
+            .child(styled)
     };
 
     let mut rows = v_flex().gap_0p5();
@@ -1326,6 +1415,14 @@ fn render_changes(
             Change::Changed { path, old, new, .. } => {
                 ("~", theme.warning, show(path, old), show(path, new))
             }
+        };
+        // Word marks were worked out with the changes; a masked value shows
+        // none (its text is not the value's).
+        let (left_runs, right_runs) = match ch {
+            Change::Changed { path, old, new, .. } if left == *old && right == *new => {
+                c.value_runs.get(path).cloned().unwrap_or_default()
+            }
+            _ => (Vec::new(), Vec::new()),
         };
         let (p1, p2, p3) = (path.clone(), path.clone(), path.clone());
         rows = rows.child(
@@ -1361,6 +1458,7 @@ fn render_changes(
                     left,
                     matches!(ch, Change::Removed { .. } | Change::Changed { .. })
                         .then_some(theme.danger),
+                    left_runs,
                 ))
                 .child(
                     h_flex()
@@ -1393,6 +1491,7 @@ fn render_changes(
                     right,
                     matches!(ch, Change::Added { .. } | Change::Changed { .. })
                         .then_some(theme.success),
+                    right_runs,
                 ))
                 .child(
                     div().invisible().group_hover("chg", |s| s.visible()).child(

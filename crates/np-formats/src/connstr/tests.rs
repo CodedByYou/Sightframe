@@ -374,3 +374,19 @@ fn edits_keep_the_quotes_they_can() {
     assert_eq!(set_value("pwd='a';x=1", 0, "it's;").unwrap(), "pwd=\"it's;\";x=1");
     assert_eq!(set_value("pwd=a;x=1", 0, "b").unwrap(), "pwd=b;x=1");
 }
+
+#[test]
+fn key_names_and_redis_passwords() {
+    use super::{is_secret_key, mask};
+    assert!(!is_secret_key("SharedAccessKeyName"), "a name, not a key");
+    assert!(is_secret_key("SharedAccessKey"));
+    assert_eq!(
+        mask("redis01:6379,password=FAKE-1,ssl=True,abortConnect=False").unwrap(),
+        "redis01:6379,password=••••,ssl=True,abortConnect=False"
+    );
+    let sb = mask("Endpoint=sb://x.servicebus.windows.net/;SharedAccessKeyName=reader;SharedAccessKey=FAKE").unwrap();
+    assert!(sb.contains("SharedAccessKeyName=reader") && sb.contains("SharedAccessKey=••••"), "{sb}");
+    // A .NET string with a comma in a value is still read the .NET way.
+    assert_eq!(mask("Server=db,1433;Password=FAKE").unwrap(), "Server=db,1433;Password=••••");
+}
+

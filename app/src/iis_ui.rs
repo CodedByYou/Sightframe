@@ -38,6 +38,23 @@ pub struct AppFiles {
     /// Folders directly inside (not hidden ones), sorted; at most 200.
     pub subfolders: Vec<SubFolder>,
     pub subfolders_capped: bool,
+    /// Deployed by release folders: the folder is `Site\current`.
+    pub releases: Option<ReleaseInfo>,
+    /// What it runs on, and how to install it when the server lacks it.
+    pub runtime: Option<(String, Option<np_formats::runtime::InstallHelp>)>,
+}
+
+/// A site deployed by release folders, as read from its folder.
+#[derive(Clone, Debug, Default)]
+pub struct ReleaseInfo {
+    /// The site's own folder (`Site\`).
+    pub site: PathBuf,
+    /// The release `current` points to.
+    pub current: String,
+    /// How many releases are kept.
+    pub count: usize,
+    /// A switch whose recycle was not confirmed (the app closed between).
+    pub switching: bool,
 }
 
 /// A folder inside an application's folder.
@@ -99,11 +116,35 @@ pub struct IisView {
     /// Bumped by every reload and change: a state poll that started before
     /// one must not write its older copy of the server back.
     pub generation: u64,
+    /// Deploys that did not finish (the app closed mid-way): their folder
+    /// and what was deployed.
+    pub unfinished: Vec<(PathBuf, String)>,
+    /// Log-folder checks shown under an application's row, by its appcmd
+    /// id: `None` while running.
+    pub checks: std::collections::HashMap<String, Option<std::rc::Rc<crate::panels::IisState>>>,
+    /// The application shown in the inspector (appcmd id).
+    pub selected_app: Option<String>,
+    /// HTTP checks by appcmd id: `None` while running.
+    pub health: std::collections::HashMap<String, Option<np_iis_manager::probe::Health>>,
+    /// Certificates bound to HTTPS ports (read after each load; Windows).
+    pub certs: std::collections::HashMap<String, np_iis_manager::probe::CertInfo>,
+    /// CPU and memory of the open panel's worker processes, and the
+    /// sample they were worked out from (for the next CPU figure).
+    pub usage: Vec<np_iis_manager::workers::Usage>,
+    pub usage_prev: Option<(std::time::Instant, Vec<np_iis_manager::workers::Sample>)>,
+    /// Recent events and security software, by pool: `None` while reading.
+    pub history: std::collections::HashMap<String, Option<std::rc::Rc<crate::iis_history::PoolHistory>>>,
     _poll: Task<()>,
     _filter_sub: Subscription,
 }
 
 fn files_for(source: &Source, server: &Server) -> Vec<AppFiles> {
+    // What this server has (the demo: a server with only .NET 6).
+    let installed = if source.is_demo() {
+        np_services::diagnose::installed_for(&np_services::Source::Demo(PathBuf::new()))
+    } else {
+        np_services::diagnose::installed()
+    };
     server
         .apps
         .iter()
@@ -139,14 +180,69 @@ fn files_for(source: &Source, server: &Server) -> Vec<AppFiles> {
                 .into_iter()
                 .map(|name| SubFolder { app_hint: app_hint(&folder.join(&name)), name })
                 .collect();
+            let releases = np_deploy::release::Releases::of(&folder).map(|r| ReleaseInfo {
+                current: r.current().unwrap_or_default(),
+                count: r.manifest.releases.len(),
+                switching: r.manifest.switching.is_some(),
+                site: r.site,
+            });
+            let runtime = installed.as_ref().and_then(|inst| app_runtime(&folder, web_config.as_deref(), inst));
             AppFiles {
                 exists: folder.is_dir(),
+                releases,
+                runtime,
                 folder,
                 web_config,
                 appsettings,
                 subfolders,
                 subfolders_capped,
             }
+        })
+        .collect()
+}
+
+/// What an IIS application runs on: its `*.runtimeconfig.json` (.NET), or
+/// web.config's `targetFramework` (.NET Framework), against what the server
+/// has; with install help when it lacks it.
+fn app_runtime(folder: &std::path::Path, web_config: Option<&std::path::Path>, inst: &np_services::diagnose::Installed) -> Option<(String, Option<np_formats::runtime::InstallHelp>)> {
+    use np_formats::runtime::{Host, Need, friendly, install_help, missing, netfx_help, netfx_wanted, parse_runtimeconfig};
+    let mut configs: Vec<PathBuf> = std::fs::read_dir(folder)
+        .ok()?
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.to_string_lossy().ends_with(".runtimeconfig.json"))
+        .collect();
+    configs.sort();
+    if let Some(cfg) = configs.first()
+        && let Some(need) = std::fs::read_to_string(cfg).ok().as_deref().and_then(parse_runtimeconfig)
+    {
+        return Some(match &need {
+            Need::SelfContained => ("Self-contained: it brings its own .NET".into(), None),
+            Need::Frameworks { frameworks, .. } => (
+                frameworks.iter().map(friendly).collect::<Vec<_>>().join(" + "),
+                install_help(&missing(&need, &inst.runtimes), Host::Iis),
+            ),
+        });
+    }
+    let wanted = netfx_wanted(&std::fs::read_to_string(web_config?).ok()?)?;
+    Some((format!(".NET Framework {wanted}"), netfx_help(&wanted, inst.netfx_release)))
+}
+
+/// Deploys left unfinished, from every application's deploy folder.
+fn unfinished_deploys() -> Vec<(PathBuf, String)> {
+    let Some(root) = crate::deploy_ui::deploys_root() else { return Vec::new() };
+    std::fs::read_dir(root)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .flat_map(|app| {
+            let mut out: Vec<(PathBuf, String)> = np_deploy::run::unfinished(&app.path())
+                .into_iter()
+                .map(|d| (d.dir.clone(), d.journal.label.clone()))
+                .collect();
+            // Unreadable records: no label (shown with their path).
+            out.extend(np_deploy::run::unreadable(&app.path()).into_iter().map(|p| (p, String::new())));
+            out
         })
         .collect()
 }
@@ -175,6 +271,38 @@ impl Workspace {
         self.tabs.iter().position(|t| matches!(t, TabItem::Iis(_)))
     }
 
+    pub(crate) fn iis_view(&self) -> Option<&IisView> {
+        self.tabs.iter().find_map(|t| match t {
+            TabItem::Iis(v) => Some(v),
+            _ => None,
+        })
+    }
+
+    /// A site's name as shown: the friendly name given to it, else IIS's.
+    pub(crate) fn site_title(&self, site: &str) -> String {
+        match self.settings.iis_sites.get(site) {
+            Some(n) if !n.label.is_empty() => n.label.clone(),
+            _ => site.to_string(),
+        }
+    }
+
+    /// Open `site` in a tab of its own (or bring it to the front).
+    pub(crate) fn iis_open_site_tab(&mut self, site: String, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(ix) = self.tabs.iter().position(|t| matches!(t, TabItem::IisSite { site: s, .. } if *s == site)) {
+            self.activate(ix, window, cx);
+            return;
+        }
+        let id = self.alloc_id();
+        // Next to the IIS tab and the other site tabs.
+        let at = self
+            .tabs
+            .iter()
+            .rposition(|t| matches!(t, TabItem::Iis(_) | TabItem::IisSite { .. }))
+            .map_or(self.tabs.len(), |i| i + 1);
+        self.tabs.insert(at, TabItem::IisSite { id, site });
+        self.activate(at, window, cx);
+    }
+
     pub(crate) fn iis_view_mut(&mut self) -> Option<&mut IisView> {
         self.tabs.iter_mut().find_map(|t| match t {
             TabItem::Iis(v) => Some(v),
@@ -195,40 +323,87 @@ impl Workspace {
         let id = self.alloc_id();
         let filter = cx.new(|cx| InputState::new(window, cx).placeholder("Filter: name, tag, host, folder"));
         let filter_sub = cx.subscribe(&filter, |_, _, _: &InputEvent, cx| cx.notify());
-        // States every 5 s, only while the tab is in front; ends with the tab.
-        let poll = cx.spawn(async move |this, cx| {
+        // States every 5 s, only while the tab is in front and the window
+        // active (on the server, each poll runs appcmd three times); ends
+        // with the tab.
+        // Every 5 s while states change; when nothing changed, 10 then 15 s
+        // (each poll is three appcmd runs, ~90 ms of CPU on a server).
+        let poll = cx.spawn_in(window, async move |this, cx| {
+            let mut wait = 5u64;
+            let mut seen_generation = 0u64;
             loop {
-                cx.background_executor().timer(Duration::from_secs(5)).await;
-                let Ok(job) = this.update(cx, |this, _| {
-                    let front = matches!(this.tabs.get(this.active), Some(TabItem::Iis(v)) if v.id == id);
+                cx.background_executor().timer(Duration::from_secs(wait)).await;
+                let Ok(job) = this.update_in(cx, |this, window, _| {
+                    let front = crate::workspace::in_front(window)
+                        && matches!(this.tabs.get(this.active), Some(TabItem::Iis(v)) if v.id == id)
+                            | matches!(this.tabs.get(this.active), Some(TabItem::IisSite { .. }));
                     let v = this.iis_view_mut()?;
+                    // The worker processes of the pool whose panel is open.
+                    let pids: Vec<u32> = v
+                        .selected_app
+                        .as_ref()
+                        .and_then(|id| {
+                            let server = v.server.as_ref()?;
+                            let app = server.apps.iter().find(|a| &a.appcmd_id() == id)?;
+                            Some(server.pool(&app.pool)?.pids.clone())
+                        })
+                        .unwrap_or_default();
                     (front && v.busy.is_none() && !v.applying && !v.loading)
-                        .then(|| Some((v.source.clone(), v.server.clone()?, v.generation)))
+                        .then(|| Some((v.source.clone(), v.server.clone()?, v.generation, pids)))
                         .flatten()
                 }) else {
                     break; // workspace gone
                 };
-                let Some((source, mut server, generation)) = job else {
+                let Some((source, mut server, generation, pids)) = job else {
+                    wait = 5;
                     continue;
                 };
-                let result = cx
-                    .background_spawn(async move { run::refresh(&source, &mut server).map(|_| server) })
+                let demo = matches!(source, Source::Fixtures(_));
+                let (result, samples) = cx
+                    .background_spawn(async move {
+                        let samples = if demo {
+                            let secs = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+                            np_iis_manager::workers::demo_sample(&pids, secs)
+                        } else {
+                            np_iis_manager::workers::sample(&pids)
+                        };
+                        (run::refresh(&source, &mut server).map(|_| server), samples)
+                    })
                     .await;
+                let now = std::time::Instant::now();
                 let alive = this.update(cx, |this, cx| {
-                    let Some(v) = this.iis_view_mut() else { return false };
+                    let v = this.iis_view_mut()?;
                     if v.id != id {
-                        return false;
+                        return None;
                     }
-                    // Not if IIS was read again or changed meanwhile.
-                    if let (Ok(server), true) = (result, v.generation == generation) {
+                    // CPU from the change since the last sample.
+                    let cpus = std::thread::available_parallelism().map_or(1, |n| n.get());
+                    let shown = match &v.usage_prev {
+                        Some((at, before)) => np_iis_manager::workers::usage(before, &samples, now - *at, cpus),
+                        None => np_iis_manager::workers::usage(&[], &samples, Duration::ZERO, cpus),
+                    };
+                    let usage_changed = shown != v.usage;
+                    v.usage = shown;
+                    v.usage_prev = (!samples.is_empty()).then_some((now, samples));
+                    if usage_changed {
+                        cx.notify();
+                    }
+                    // Not if IIS was read again or changed meanwhile; and a
+                    // redraw only when a state did change.
+                    if let (Ok(server), true) = (result, v.generation == generation)
+                        && v.server.as_ref() != Some(&server)
+                    {
                         v.server = Some(server);
+                        cx.notify();
+                        return Some(true);
                     }
-                    cx.notify();
-                    true
+                    Some(false)
                 });
-                if !matches!(alive, Ok(true)) {
-                    break;
-                }
+                let Ok(Some(changed)) = alive else { break };
+                // Something happened (a state, or IIS read again after a
+                // change): back to the quick pace.
+                wait = if changed || generation != seen_generation { 5 } else { (wait + 5).min(15) };
+                seen_generation = generation;
             }
         });
         let view = IisView {
@@ -245,6 +420,14 @@ impl Workspace {
             busy: None,
             applying: false,
             generation: 0,
+            unfinished: Vec::new(),
+            checks: Default::default(),
+            selected_app: None,
+            health: Default::default(),
+            certs: Default::default(),
+            history: Default::default(),
+            usage: Vec::new(),
+            usage_prev: None,
             _poll: poll,
             _filter_sub: filter_sub,
         };
@@ -266,7 +449,7 @@ impl Workspace {
                 .background_spawn(async move {
                     run::load(&source).map(|server| {
                         let files = files_for(&source, &server);
-                        (server, files)
+                        (server, files, unfinished_deploys())
                     })
                 })
                 .await;
@@ -274,7 +457,8 @@ impl Workspace {
                 let Some(v) = this.iis_view_mut() else { return };
                 v.loading = false;
                 match result {
-                    Ok((server, files)) => {
+                    Ok((server, files, unfinished)) => {
+                        v.unfinished = unfinished;
                         // Keep the selection; else the first pool.
                         if v.selected.as_ref().is_none_or(|s| server.pool(s).is_none()) {
                             v.selected = server.pools.first().map(|p| p.name.clone());
@@ -285,6 +469,19 @@ impl Workspace {
                         v.server = Some(server);
                         v.files = files;
                         v.error = None;
+                        // Certificates of HTTPS bindings, quietly after.
+                        if matches!(v.source, Source::Appcmd) {
+                            cx.spawn(async move |this, cx| {
+                                let certs = cx.background_spawn(async { np_iis_manager::probe::ssl_certs() }).await;
+                                let _ = this.update(cx, |this, cx| {
+                                    if let Some(v) = this.iis_view_mut() {
+                                        v.certs = certs;
+                                        cx.notify();
+                                    }
+                                });
+                            })
+                            .detach();
+                        }
                     }
                     Err(e) => v.error = Some(e),
                 }
@@ -294,7 +491,85 @@ impl Workspace {
         .detach();
     }
 
-    fn iis_select(&mut self, pool: String, cx: &mut Context<Self>) {
+    /// Show `app_id` in the inspector (again: hide it).
+    pub(crate) fn iis_select_app(&mut self, app_id: String, cx: &mut Context<Self>) {
+        if let Some(v) = self.iis_view_mut() {
+            v.selected_app = if v.selected_app.as_deref() == Some(app_id.as_str()) { None } else { Some(app_id) };
+            // Another pool's figures are not this one's.
+            v.usage.clear();
+            v.usage_prev = None;
+        }
+        self.iis_sample_now(cx);
+        cx.notify();
+    }
+
+    /// Sample the open panel's worker processes now (memory at once; CPU
+    /// from the next sample, on the tab's refresh).
+    pub(crate) fn iis_sample_now(&mut self, cx: &mut Context<Self>) {
+        let Some(v) = self.iis_view() else { return };
+        let Some(pids) = v.selected_app.as_ref().and_then(|id| {
+            let server = v.server.as_ref()?;
+            let app = server.apps.iter().find(|a| &a.appcmd_id() == id)?;
+            Some(server.pool(&app.pool)?.pids.clone())
+        }) else {
+            return;
+        };
+        if pids.is_empty() {
+            return;
+        }
+        let demo = matches!(v.source, Source::Fixtures(_));
+        cx.spawn(async move |this, cx| {
+            let samples = cx
+                .background_spawn(async move {
+                    if demo {
+                        let secs = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+                        np_iis_manager::workers::demo_sample(&pids, secs)
+                    } else {
+                        np_iis_manager::workers::sample(&pids)
+                    }
+                })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                if let Some(v) = this.iis_view_mut() {
+                    v.usage = np_iis_manager::workers::usage(&[], &samples, Duration::ZERO, 1);
+                    v.usage_prev = (!samples.is_empty()).then_some((std::time::Instant::now(), samples));
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// GET the application's address on this server (on demand only).
+    pub(crate) fn iis_health_check(&mut self, app_id: String, cx: &mut Context<Self>) {
+        let Some(v) = self.iis_view_mut() else { return };
+        let Some(server) = &v.server else { return };
+        let Some(app) = server.apps.iter().find(|a| a.appcmd_id() == app_id) else { return };
+        let Some(site) = server.site(&app.site) else { return };
+        // The first web binding (https first: that is what people use).
+        let mut web: Vec<&np_iis_manager::Binding> = site.bindings.iter().filter(|b| b.is_web()).collect();
+        web.sort_by_key(|b| b.protocol != "https");
+        let Some((binding, url)) = web.first().and_then(|b| Some(((*b).clone(), b.url(&app.path)?))) else { return };
+        if v.source.is_demo() {
+            v.health.insert(app_id, Some(np_iis_manager::probe::Health::NoAnswer("demo data: not checked".into())));
+            cx.notify();
+            return;
+        }
+        v.health.insert(app_id.clone(), None);
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let h = cx.background_spawn(async move { np_iis_manager::probe::http_check(&url, &binding) }).await;
+            let _ = this.update(cx, |this, cx| {
+                if let Some(v) = this.iis_view_mut() {
+                    v.health.insert(app_id, Some(h));
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub(crate) fn iis_select(&mut self, pool: String, cx: &mut Context<Self>) {
         if let Some(v) = self.iis_view_mut() {
             v.selected = Some(pool);
         }
@@ -304,6 +579,9 @@ impl Workspace {
     /// Start / stop / recycle. Stopping or recycling asks first, naming every
     /// application it interrupts.
     pub(crate) fn iis_action(&mut self, action: Action, name: String, window: &mut Window, cx: &mut Context<Self>) {
+        if self.read_only_refuses(window, cx) {
+            return;
+        }
         let Some(v) = self.iis_view_mut() else { return };
         if !v.elevated {
             self.iis_offer_elevation(window, cx);
@@ -336,11 +614,12 @@ impl Workspace {
                 PromptLevel::Warning,
                 &message,
                 Some(&detail),
-                &[action.verb(), "Cancel"],
+                // Cancel first: the default, so Enter or Space changes nothing.
+                &["Cancel", action.verb()],
                 cx,
             );
             cx.spawn_in(window, async move |this, cx| {
-                if answer.await == Ok(0) {
+                if answer.await == Ok(1) {
                     let _ = this.update_in(cx, |this, window, cx| this.iis_run(action, name, window, cx));
                 }
             })
@@ -393,6 +672,9 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.read_only_refuses(window, cx) {
+            return;
+        }
         let Some(v) = self.iis_view_mut() else { return };
         if v.applying || v.busy.is_some() {
             return;
@@ -501,16 +783,45 @@ impl Workspace {
         Ok(Some(kept))
     }
 
+    /// Finish (copy the rest, bring it back) or roll back a deploy that was
+    /// cut short.
+    fn iis_resume_deploy(&mut self, dir: PathBuf, finish: bool, window: &mut Window, cx: &mut Context<Self>) {
+        cx.spawn_in(window, async move |this, cx| {
+            let result = cx
+                .background_spawn(async move {
+                    let mut d = np_deploy::run::Deploy::open(&dir)?;
+                    if finish {
+                        let never = std::sync::atomic::AtomicBool::new(false);
+                        d.copy(&never, |_, _| {})?;
+                        d.bring_online()?;
+                        Ok(format!("Finished the deploy of {}: it is online.", d.journal.label))
+                    } else {
+                        d.rollback()?;
+                        Ok(format!("Rolled back the deploy of {}: the previous version is online.", d.journal.label))
+                    }
+                })
+                .await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                match result {
+                    Ok(m) => this.notify_info(m, window, cx),
+                    Err::<String, String>(e) => this.notify_error(e, window, cx),
+                }
+                this.iis_reload(cx);
+            });
+        })
+        .detach();
+    }
+
     fn iis_offer_elevation(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let answer = window.prompt(
             PromptLevel::Info,
             "Starting, stopping and recycling need administrator rights.",
-            Some("Restart NotePad Pro as administrator? Your open files are reopened; save your changes first."),
-            &["Restart as Administrator", "Cancel"],
+            Some("Restart Sightframe as administrator? Your open files are reopened; save your changes first."),
+            &["Cancel", "Restart as Administrator"],
             cx,
         );
         cx.spawn_in(window, async move |this, cx| {
-            if answer.await != Ok(0) {
+            if answer.await != Ok(1) {
                 return;
             }
             let _ = this.update_in(cx, |this, window, cx| {
@@ -548,12 +859,94 @@ impl Workspace {
         cx.notify();
     }
 
-    pub(crate) fn iis_check_logs(&mut self, folder: PathBuf, cx: &mut Context<Self>) {
-        // Panel first: opening it checks the active file's folder, which
-        // would replace this site's result.
-        self.set_panel(Some(crate::panels::Panel::Iis), cx);
-        self.run_iis_check(Some(folder), cx);
+    /// Check an application's log folders, shown under its row (as its
+    /// pool's identity; ACLs are read off the UI thread).
+    pub(crate) fn iis_check_logs(&mut self, app_id: String, cx: &mut Context<Self>) {
+        let Some(v) = self.iis_view_mut() else { return };
+        let Some(server) = &v.server else { return };
+        let Some((ai, app)) = server.apps.iter().enumerate().find(|(_, a)| a.appcmd_id() == app_id) else { return };
+        let Some(folder) = v.files.get(ai).map(|f| f.folder.clone()) else { return };
+        let account = server.pool(&app.pool).map(|p| p.account());
+        v.checks.insert(app_id.clone(), None);
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let state = cx.background_spawn(async move { crate::panels::IisState::check(folder, account) }).await;
+            let _ = this.update(cx, |this, cx| {
+                if let Some(v) = this.iis_view_mut()
+                    && let Some(slot) = v.checks.get_mut(&app_id)
+                {
+                    *slot = Some(std::rc::Rc::new(state));
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
+
+    /// Settle an unconfirmed release switch: recycle (keep the new release)
+    /// or point back and recycle (the previous one).
+    pub(crate) fn iis_settle_switch(&mut self, app_id: String, keep: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if self.read_only_refuses(window, cx) {
+            return;
+        }
+        let Some(v) = self.iis_view_mut() else { return };
+        if !v.elevated {
+            self.iis_offer_elevation(window, cx);
+            return;
+        }
+        let Some(server) = &v.server else { return };
+        let Some((ai, app)) = server.apps.iter().enumerate().find(|(_, a)| a.appcmd_id() == app_id) else { return };
+        let (Some(folder), pool, source) = (v.files.get(ai).map(|f| f.folder.clone()), app.pool.clone(), v.source.clone()) else { return };
+        cx.spawn_in(window, async move |this, cx| {
+            let result = cx
+                .background_spawn(async move {
+                    let mut r = np_deploy::release::Releases::of(&folder).ok_or("The release folders cannot be read")?;
+                    if !keep {
+                        r.switch_back()?;
+                    }
+                    np_iis_manager::run::run_action(&source, Action::RecyclePool, &pool)?;
+                    r.confirm()
+                })
+                .await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                if let Err(e) = result {
+                    this.notify_error(e, window, cx);
+                }
+                this.iis_reload(cx);
+            });
+        })
+        .detach();
+    }
+
+    pub(crate) fn iis_close_check(&mut self, app_id: &str, cx: &mut Context<Self>) {
+        if let Some(v) = self.iis_view_mut() {
+            v.checks.remove(app_id);
+        }
+        cx.notify();
+    }
+}
+
+/// A site's own tab: that site's page, from the IIS tab's data.
+pub fn render_site_tab(ws: &Workspace, site: &str, cx: &mut Context<Workspace>) -> AnyElement {
+    let theme = cx.theme().clone();
+    let Some(v) = ws.iis_view() else {
+        return div().p_6().text_sm().text_color(theme.muted_foreground).child("The IIS tab is closed.").into_any_element();
+    };
+    let body = match &v.server {
+        Some(server) if server.site(site).is_some() => crate::iis_sites::site_detail(ws, v, server, Some(site), true, cx),
+        Some(_) => div()
+            .p_6()
+            .text_sm()
+            .text_color(theme.muted_foreground)
+            .child(format!("IIS has no site named {site} any more."))
+            .into_any_element(),
+        None if v.loading => div().p_6().text_sm().text_color(theme.muted_foreground).child("Reading IIS…").into_any_element(),
+        None => div().p_6().text_sm().text_color(theme.danger).child(v.error.clone().unwrap_or_default()).into_any_element(),
+    };
+    v_flex()
+        .size_full()
+        .child(div().id("iis-site-tab").flex_1().min_h_0().overflow_y_scroll().child(body))
+        .into_any_element()
 }
 
 /// The tab's content.
@@ -588,7 +981,8 @@ pub fn render_iis(ws: &Workspace, v: &IisView, cx: &mut Context<Workspace>) -> A
         .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).child("IIS"))
         .child(div().text_xs().text_color(theme.muted_foreground).child(summary))
         .when(v.source.is_demo(), |el| el.child(chip("Demo data", theme.info)))
-        .when(!v.elevated, |el| {
+        .when(ws.settings.read_only, |el| el.child(chip("Read-only mode", theme.warning)))
+        .when(!v.elevated && !ws.settings.read_only, |el| {
             el.child(
                 Button::new("iis-elevate")
                     .label("Read-only · Restart as administrator")
@@ -909,23 +1303,132 @@ pub fn render_iis(ws: &Workspace, v: &IisView, cx: &mut Context<Workspace>) -> A
             .child(
                 v_flex()
                     .child(
-                        div()
-                            .px_4()
-                            .pt_3()
-                            .pb_1()
-                            .text_xs()
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(theme.muted_foreground)
-                            .child("SITES"),
+                        h_flex()
+                            .pl_4()
+                            .pr_2()
+                            .pt_2()
+                            .items_center()
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .text_xs()
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(theme.muted_foreground)
+                                    .child("SITES"),
+                            )
+                            .child(crate::iis_sites::group_menu(&ws.settings.iis_group, cx)),
                     )
                     .child(crate::iis_sites::site_list(ws, v, server, &filter, cx)),
             );
-        (sites, crate::iis_sites::site_detail(ws, v, server, cx))
+        // The site shown is one the filter lets through: the selected one,
+        // else the first match.
+        let shown = v
+            .selected_site
+            .as_deref()
+            .filter(|s| crate::iis_sites::site_visible(ws, server, s, &filter))
+            .map(str::to_string)
+            .or_else(|| server.sites.iter().find(|s| crate::iis_sites::site_visible(ws, server, &s.name, &filter)).map(|s| s.name.clone()));
+        (sites, crate::iis_sites::site_detail(ws, v, server, shown.as_deref(), false, cx))
     };
+
+    // Deploys cut short: the site may still show "Updating".
+    let mut banners = v_flex();
+    for (i, (dir, label)) in v.unfinished.iter().enumerate() {
+        if label.is_empty() {
+            let path = dir.clone();
+            banners = banners.child(
+                h_flex()
+                    .px_4()
+                    .py_2()
+                    .gap_3()
+                    .items_center()
+                    .bg(theme.warning.opacity(0.12))
+                    .border_b_1()
+                    .border_color(theme.border)
+                    .child(Icon::new(IconName::TriangleAlert).small().text_color(theme.warning))
+                    .child(div().flex_1().min_w_0().text_sm().child(format!(
+                        "A deploy record cannot be read ({}). It may be a deploy that did not finish: deploys of that application wait until it is fixed or removed.",
+                        dir.display()
+                    )))
+                    .child(
+                        Button::new(("dep-bad", i))
+                            .label("Open it")
+                            .xsmall()
+                            .on_click(cx.listener(move |this, _, window, cx| this.iis_open_files(vec![path.clone()], window, cx))),
+                    ),
+            );
+            continue;
+        }
+        let (d1, d2) = (dir.clone(), dir.clone());
+        banners = banners.child(
+            h_flex()
+                .px_4()
+                .py_2()
+                .gap_3()
+                .items_center()
+                .bg(theme.warning.opacity(0.12))
+                .border_b_1()
+                .border_color(theme.border)
+                .child(Icon::new(IconName::TriangleAlert).small().text_color(theme.warning))
+                .child(div().flex_1().text_sm().child(format!(
+                    "The deploy of {label} did not finish: the site may still show its \"Updating\" page."
+                )))
+                .child(
+                    Button::new(("dep-finish", i))
+                        .label("Finish it")
+                        .xsmall()
+                        .on_click(cx.listener(move |this, _, window, cx| this.iis_resume_deploy(d1.clone(), true, window, cx))),
+                )
+                .child(
+                    Button::new(("dep-undo", i))
+                        .label("Roll back")
+                        .xsmall()
+                        .on_click(cx.listener(move |this, _, window, cx| this.iis_resume_deploy(d2.clone(), false, window, cx))),
+                ),
+        );
+    }
+
+    // A release switch whose recycle was never confirmed (the app closed in
+    // between): IIS serves either release until the pool recycles.
+    if let Some(server) = &v.server {
+        for (ai, app) in server.apps.iter().enumerate() {
+            let Some(r) = v.files.get(ai).and_then(|f| f.releases.as_ref()).filter(|r| r.switching) else { continue };
+            let label = crate::iis_sites::address(server.site(&app.site), &app.path).unwrap_or_else(|| app.display_name());
+            let (id1, id2) = (app.appcmd_id(), app.appcmd_id());
+            banners = banners.child(
+                h_flex()
+                    .px_4()
+                    .py_2()
+                    .gap_3()
+                    .items_center()
+                    .bg(theme.warning.opacity(0.12))
+                    .border_b_1()
+                    .border_color(theme.border)
+                    .child(Icon::new(IconName::TriangleAlert).small().text_color(theme.warning))
+                    .child(div().flex_1().text_sm().child(format!(
+                        "{label} was switched to release {} but {} was not recycled: IIS may serve either release until it is.",
+                        r.current, app.pool
+                    )))
+                    .child(
+                        Button::new(("rel-recycle", ai))
+                            .label("Recycle now")
+                            .xsmall()
+                            .on_click(cx.listener(move |this, _, window, cx| this.iis_settle_switch(id1.clone(), true, window, cx))),
+                    )
+                    .child(
+                        Button::new(("rel-back", ai))
+                            .label("Switch back")
+                            .xsmall()
+                            .on_click(cx.listener(move |this, _, window, cx| this.iis_settle_switch(id2.clone(), false, window, cx))),
+                    ),
+            );
+        }
+    }
 
     v_flex()
         .size_full()
         .child(header)
+        .child(banners)
         .child(
             h_flex()
                 .flex_1()

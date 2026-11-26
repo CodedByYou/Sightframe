@@ -1,10 +1,10 @@
 {
   "$schema": "https://github.com/longbridge/gpui-kit/raw/refs/heads/main/.theme-schema.json",
-  "name": "NotePad Pro",
-  "author": "NotePad Pro",
+  "name": "Sightframe",
+  "author": "Sightframe",
   "themes": [
     {
-      "name": "NotePad Pro Light",
+      "name": "Sightframe Light",
       "mode": "light",
       "radius": 6,
       "radius.lg": 8,
@@ -221,7 +221,7 @@
       }
     },
     {
-      "name": "NotePad Pro Dark",
+      "name": "Sightframe Dark",
       "mode": "dark",
       "radius": 6,
       "radius.lg": 8,

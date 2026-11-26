@@ -257,31 +257,31 @@ pub fn webdav_issue(src: &str, installed: Option<bool>) -> Option<crate::Issue> 
 
 /// An element of a web.config: name, enclosing element names (outermost
 /// first), attributes and where it is.
-struct Elem {
-    name: String,
-    parents: Vec<String>,
-    attrs: Vec<(String, String)>,
+pub(crate) struct Elem {
+    pub(crate) name: String,
+    pub(crate) parents: Vec<String>,
+    pub(crate) attrs: Vec<(String, String)>,
     /// The start tag (or the whole `<x … />`).
-    start: usize,
-    end: usize,
+    pub(crate) start: usize,
+    pub(crate) end: usize,
     /// `<x … />`.
-    self_closing: bool,
+    pub(crate) self_closing: bool,
     /// Where the content ends: the start of `</x>` (`end` when self-closing).
-    content_end: usize,
+    pub(crate) content_end: usize,
 }
 
 impl Elem {
-    fn attr(&self, key: &str) -> Option<&str> {
+    pub(crate) fn attr(&self, key: &str) -> Option<&str> {
         self.attrs.iter().find(|(k, _)| k.eq_ignore_ascii_case(key)).map(|(_, v)| v.as_str())
     }
-    fn parent(&self) -> &str {
+    pub(crate) fn parent(&self) -> &str {
         self.parents.last().map(String::as_str).unwrap_or("")
     }
 }
 
 /// Every element, in file order; `None` when the file does not parse (it
 /// has its own errors then).
-fn elements(src: &str) -> Option<Vec<Elem>> {
+pub(crate) fn elements(src: &str) -> Option<Vec<Elem>> {
     let mut reader = Reader::from_str(src);
     let mut stack: Vec<String> = Vec::new();
     let mut open: Vec<usize> = Vec::new();
@@ -332,12 +332,12 @@ fn warning(src: &str, at: std::ops::Range<usize>, message: String, severity: cra
 }
 
 /// How lines are written in `src`: the newline and one indentation step.
-fn style(src: &str) -> (&'static str, String) {
+pub(crate) fn style(src: &str) -> (&'static str, String) {
     (if src.contains("\r\n") { "\r\n" } else { "\n" }, indent_unit(src))
 }
 
 /// The leading whitespace of the line `pos` is on.
-fn line_indent(src: &str, pos: usize) -> String {
+pub(crate) fn line_indent(src: &str, pos: usize) -> String {
     let start = src[..pos].rfind('\n').map_or(0, |i| i + 1);
     src[start..].chars().take_while(|c| *c == ' ' || *c == '\t').collect()
 }
@@ -346,7 +346,7 @@ fn line_indent(src: &str, pos: usize) -> String {
 /// the first children of `el`: right after its start tag, so a `<remove>`
 /// comes before any `<add>` of the same name. A self-closing `<el … />` is
 /// opened up.
-fn insert_first(src: &str, el: &Elem, lines: &[String]) -> crate::Edit {
+pub(crate) fn insert_first(src: &str, el: &Elem, lines: &[String]) -> crate::Edit {
     let (nl, unit) = style(src);
     let indent = line_indent(src, el.start);
     let child = format!("{indent}{unit}");
@@ -363,7 +363,7 @@ fn insert_first(src: &str, el: &Elem, lines: &[String]) -> crate::Edit {
 }
 
 /// The `<system.webServer>` that holds `pos` (inside a `<location>` too).
-fn web_server_at(els: &[Elem], pos: usize) -> Option<&Elem> {
+pub(crate) fn web_server_at(els: &[Elem], pos: usize) -> Option<&Elem> {
     els.iter()
         .filter(|e| e.name == "system.webServer" && e.start <= pos && pos <= e.content_end)
         .max_by_key(|e| e.start)
@@ -371,7 +371,7 @@ fn web_server_at(els: &[Elem], pos: usize) -> Option<&Elem> {
 }
 
 /// A direct child `name` of `parent`.
-fn child<'a>(els: &'a [Elem], parent: &Elem, name: &str) -> Option<&'a Elem> {
+pub(crate) fn child<'a>(els: &'a [Elem], parent: &Elem, name: &str) -> Option<&'a Elem> {
     els.iter().find(|e| {
         e.name == name && e.start > parent.start && e.start < parent.content_end && e.parents.len() == parent.parents.len() + 1
     })
@@ -403,7 +403,7 @@ fn add_to_web_server(src: &str, els: &[Elem], pos: usize, modules: &[String], ha
 }
 
 /// The byte range of attribute `key`'s value inside `el`'s start tag.
-fn attr_value_range(src: &str, el: &Elem, key: &str) -> Option<std::ops::Range<usize>> {
+pub(crate) fn attr_value_range(src: &str, el: &Elem, key: &str) -> Option<std::ops::Range<usize>> {
     let tag = &src[el.start..el.end];
     let lower = tag.to_ascii_lowercase();
     let mut from = 0;
@@ -748,7 +748,7 @@ pub fn server_issues(src: &str, facts: &ServerFacts, runtimeconfig: Option<&str>
                 src,
                 e.start..e.end,
                 format!(
-                    "This is an ASP.NET Core app, but the ASP.NET Core Module ({module}) is not installed on this server: the site fails with 500.19 (0x8007000d). Install the ASP.NET Core Hosting Bundle for the app's .NET version, then restart IIS (iisreset)."
+                    "This is an ASP.NET Core app, but the ASP.NET Core Module ({module}) is not installed on this server: the site fails with 500.19 (0x8007000d). Install the ASP.NET Core Hosting Bundle for the app's .NET version (https://dotnet.microsoft.com/download/dotnet), then restart IIS (iisreset)."
                 ),
                 Warning,
             ));
@@ -801,7 +801,7 @@ fn runtime_issues(src: &str, at: std::ops::Range<usize>, runtimeconfig: &str, in
             src,
             at.clone(),
             format!(
-                "The app needs {name} {version} (or a later {major_minor}.x), but this server has {present}: the site fails with 500.31 (\"failed to locate ASP.NET Core runtime\"). Install the ASP.NET Core {major_minor} Hosting Bundle (it brings both runtimes), then restart IIS (iisreset)."
+                "The app needs {name} {version} (or a later {major_minor}.x), but this server has {present}: the site fails with 500.31 (\"failed to locate ASP.NET Core runtime\"). Install the ASP.NET Core {major_minor} Hosting Bundle (it brings both runtimes; https://dotnet.microsoft.com/download/dotnet/{major_minor}), then restart IIS (iisreset)."
             ),
             crate::Severity::Warning,
         ));

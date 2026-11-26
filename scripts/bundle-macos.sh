@@ -6,20 +6,30 @@ set -eu
 cd "$(dirname "$0")/.."
 PROFILE="${1:-release}"
 if [ "$PROFILE" = "release" ]; then cargo build --release -p notepadpro; else cargo build -p notepadpro; fi
-APP="target/$PROFILE/NotePad Pro.app"
+APP="target/$PROFILE/Sightframe.app"
 rm -rf "$APP"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 cp "target/$PROFILE/notepadpro" "$APP/Contents/MacOS/notepadpro"
+# The icon, from app/assets/icon-1024.png (sips and iconutil come with macOS).
+SET="$(mktemp -d)/Sightframe.iconset"
+mkdir -p "$SET"
+for s in 16 32 128 256 512; do
+  sips -z $s $s app/assets/icon-1024.png --out "$SET/icon_${s}x${s}.png" >/dev/null
+  d=$((s * 2))
+  sips -z $d $d app/assets/icon-1024.png --out "$SET/icon_${s}x${s}@2x.png" >/dev/null
+done
+iconutil -c icns "$SET" -o "$APP/Contents/Resources/Sightframe.icns"
 VERSION=$(grep -m1 '^version' Cargo.toml | sed 's/.*"\(.*\)".*/\1/')
 cat > "$APP/Contents/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
-  <key>CFBundleName</key><string>NotePad Pro</string>
-  <key>CFBundleDisplayName</key><string>NotePad Pro</string>
+  <key>CFBundleName</key><string>Sightframe</string>
+  <key>CFBundleDisplayName</key><string>Sightframe</string>
   <key>CFBundleIdentifier</key><string>dev.notepadpro.app</string>
   <key>CFBundleExecutable</key><string>notepadpro</string>
+  <key>CFBundleIconFile</key><string>Sightframe</string>
   <key>CFBundlePackageType</key><string>APPL</string>
   <key>CFBundleShortVersionString</key><string>$VERSION</string>
   <key>CFBundleVersion</key><string>$VERSION</string>

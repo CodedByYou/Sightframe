@@ -371,7 +371,7 @@ pub fn recycle_label(minutes: Option<u64>) -> String {
 /// The commands as one Command Prompt script (run as administrator), to
 /// repeat the change on another server.
 pub fn script(changes: &[Change]) -> String {
-    let mut out = String::from("REM NotePad Pro: run in an administrator Command Prompt\r\n");
+    let mut out = String::from("REM Sightframe: run in an administrator Command Prompt\r\n");
     for c in changes {
         out.push_str(&format!("REM {}\r\n", c.describe()));
         for args in c.commands() {

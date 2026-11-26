@@ -20,9 +20,11 @@ np-history = { path = "crates/np-history" }
 np-search = { path = "crates/np-search" }
 np-iis = { path = "crates/np-iis" }
 np-iis-manager = { path = "crates/np-iis-manager" }
+np-services = { path = "crates/np-services" }
 np-grep = { path = "crates/np-grep" }
 np-track = { path = "crates/np-track" }
 np-bigfile = { path = "crates/np-bigfile" }
+np-deploy = { path = "crates/np-deploy" }
 thiserror = "2"
 regex = "1"
 memchr = "2"

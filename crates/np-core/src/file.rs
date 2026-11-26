@@ -213,15 +213,103 @@ fn write_bytes(target: &Path, bytes: &[u8]) -> Result<(), FileError> {
     }
 }
 
+/// Replace `target` with a copy of `source` (any size, streamed) in one
+/// step, as saves do: the copy is written next to `target` (so it gets that
+/// folder's permissions), takes the original's ACL and dates, and is renamed
+/// over it. Unlike a save it never writes in place: a half-copied program
+/// file is worse than a clear error. A missing `target` is created.
+pub fn replace_file_from(source: &Path, target: &Path) -> Result<(), FileError> {
+    let target = follow_link(target);
+    let target = target.as_path();
+    let existing = match fs::metadata(target) {
+        Ok(meta) => {
+            if meta.permissions().readonly() {
+                return Err(FileError::ReadOnly(target.to_path_buf()));
+            }
+            retry_locked(|| fs::OpenOptions::new().write(true).open(target).map(drop))
+                .map_err(|e| classify(target, e))?;
+            true
+        }
+        Err(_) => false,
+    };
+    let tmp = temp_path(target, "tmp");
+    let mut created = false;
+    let written = (|| {
+        let mut from = fs::File::open(source)?;
+        let mut f = fs::OpenOptions::new().write(true).create_new(true).open(&tmp)?;
+        created = true;
+        std::io::copy(&mut from, &mut f)?;
+        if existing {
+            platform::copy_metadata(target, &tmp, &f);
+        }
+        f.sync_all()
+    })();
+    if let Err(e) = written {
+        if created {
+            platform::discard(&tmp);
+        }
+        return Err(classify(target, e));
+    }
+    match platform::replace(&tmp, target, existing) {
+        Ok(()) => Ok(()),
+        Err(Replace::InPlace) => {
+            platform::discard(&tmp);
+            Err(FileError::Locked(target.to_path_buf()))
+        }
+        Err(Replace::Failed(e)) => {
+            platform::discard(&tmp);
+            Err(classify(target, e))
+        }
+    }
+}
+
+/// Move `staged` (a complete file on the same volume, e.g. prepared next
+/// to the site) over `target` in one rename, after giving it the original's
+/// ACL and dates. Near-instant whatever the size. Never writes in place.
+pub fn replace_file_with(staged: &Path, target: &Path) -> Result<(), FileError> {
+    let target = follow_link(target);
+    let target = target.as_path();
+    let existing = match fs::metadata(target) {
+        Ok(meta) => {
+            if meta.permissions().readonly() {
+                return Err(FileError::ReadOnly(target.to_path_buf()));
+            }
+            retry_locked(|| fs::OpenOptions::new().write(true).open(target).map(drop))
+                .map_err(|e| classify(target, e))?;
+            true
+        }
+        Err(_) => false,
+    };
+    if existing {
+        let f = fs::OpenOptions::new().write(true).open(staged).map_err(|e| classify(staged, e))?;
+        platform::copy_metadata(target, staged, &f);
+    }
+    match platform::replace(staged, target, existing) {
+        Ok(()) => Ok(()),
+        Err(Replace::InPlace) => Err(FileError::Locked(target.to_path_buf())),
+        Err(Replace::Failed(e)) => Err(classify(target, e)),
+    }
+}
+
 /// Overwrite the file's bytes, keeping the file itself (and with it every
 /// permission, link and stream it has).
 fn write_in_place(target: &Path, bytes: &[u8]) -> Result<(), FileError> {
+    IN_PLACE_SAVES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     (|| {
         let mut f = fs::OpenOptions::new().write(true).truncate(true).open(target)?;
         f.write_all(bytes)?;
         f.sync_all()
     })()
     .map_err(|e| classify(target, e))
+}
+
+/// Saves written in place (not one rename) since the process started: a
+/// reader could see them half written. For tests and diagnostics.
+static IN_PLACE_SAVES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+#[doc(hidden)]
+pub fn in_place_saves() -> usize {
+    IN_PLACE_SAVES.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 enum Replace {
@@ -303,11 +391,21 @@ pub fn interrupted_saves(path: &Path, min_age: std::time::Duration) -> Vec<PathB
 
 /// Retry a few times (~0.4 s in all) while another program briefly holds the
 /// file: virus scanners and backup agents open files right after they change.
-fn retry_locked<T>(mut f: impl FnMut() -> std::io::Result<T>) -> std::io::Result<T> {
+fn retry_locked<T>(f: impl FnMut() -> std::io::Result<T>) -> std::io::Result<T> {
+    retry_while(f, is_locked, 200)
+}
+
+/// Retry `f` while `transient` says its error may pass, waiting 25, 50, …
+/// up to `max_wait` ms between tries.
+fn retry_while<T>(
+    mut f: impl FnMut() -> std::io::Result<T>,
+    transient: impl Fn(&std::io::Error) -> bool,
+    max_wait: u64,
+) -> std::io::Result<T> {
     let mut wait = 25;
     loop {
         match f() {
-            Err(e) if is_locked(&e) && wait <= 200 => {
+            Err(e) if transient(&e) && wait <= max_wait => {
                 std::thread::sleep(std::time::Duration::from_millis(wait));
                 wait *= 2;
             }
@@ -409,7 +507,7 @@ mod platform {
 
 #[cfg(windows)]
 mod platform {
-    use super::{Replace, retry_locked};
+    use super::Replace;
     use std::{fs, io, os::windows::ffi::OsStrExt, os::windows::io::AsRawHandle, path::Path};
     use windows_sys::Win32::Foundation::{HLOCAL, LocalFree};
     use windows_sys::Win32::Security::Authorization::{
@@ -594,7 +692,12 @@ mod platform {
     /// file at `target` (unlike `ReplaceFileW`, which renames the original
     /// away first, so a kill between its two steps left no file).
     pub(super) fn replace(tmp: &Path, target: &Path, existing: bool) -> Result<(), Replace> {
-        let result = retry_locked(|| {
+        // Access denied is retried too: replacing a file another program has
+        // open without delete sharing (a virus scanner looking at the last
+        // save) is refused with it, and that passes in a moment. Only when it
+        // lasts is the file written in place (not atomic).
+        let transient = |e: &io::Error| super::is_locked(e) || (existing && e.raw_os_error() == Some(ERROR_ACCESS_DENIED));
+        let result = super::retry_while(|| {
             if !existing {
                 return move_file(tmp, target, false);
             }
@@ -606,7 +709,7 @@ mod platform {
                 }
                 r => r,
             }
-        });
+        }, transient, 400);
         match result {
             Ok(()) => Ok(()),
             // No right to replace the original, or another program holds it

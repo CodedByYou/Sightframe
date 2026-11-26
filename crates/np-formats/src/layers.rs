@@ -80,10 +80,13 @@ pub fn effective(layers: &[Layer]) -> Result<Vec<Effective>, (usize, Issue)> {
 /// which requires the base `name.json` to exist next to it.
 pub fn layer_name(path: &Path) -> Option<(String, Option<String>)> {
     let name = path.file_name()?.to_string_lossy().into_owned();
-    if name.len() <= 5 || !name[name.len() - 5..].eq_ignore_ascii_case(".json") {
+    // Byte offsets: `name.len() - 5` can fall inside a character of a
+    // non-ASCII name (`تقرير.txt`), so check it is a boundary before slicing.
+    let cut = name.len().checked_sub(5).filter(|&i| i > 0 && name.is_char_boundary(i))?;
+    if !name[cut..].eq_ignore_ascii_case(".json") {
         return None;
     }
-    let stem = &name[..name.len() - 5];
+    let stem = &name[..cut];
     match stem.split_once('.') {
         None if !stem.is_empty() => Some((stem.to_string(), None)),
         Some((base, env)) if !base.is_empty() && !env.is_empty() && !env.contains('.') => {
@@ -119,6 +122,32 @@ pub fn siblings(path: &Path) -> Option<(PathBuf, Vec<(String, PathBuf)>)> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn non_ascii_names_do_not_break_layering() {
+        use std::path::Path;
+        // The last five bytes of these cut a character in half.
+        for name in ["تقرير.txt", "ملف", "日本語ファイル", "é.jsoné", "x.é"] {
+            assert_eq!(super::layer_name(Path::new(name)), None, "{name}");
+        }
+        assert_eq!(
+            super::layer_name(Path::new("إعدادات.Production.json")),
+            Some(("إعدادات".to_string(), Some("Production".to_string())))
+        );
+        // A folder holding such a file next to a layered set.
+        let dir = std::env::temp_dir().join(format!("np-layers-non-ascii-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        for f in ["appsettings.json", "appsettings.Production.json", "تقرير.txt", "ملف"] {
+            std::fs::write(dir.join(f), "{}").unwrap();
+        }
+        let (base, envs) = super::siblings(&dir.join("appsettings.json")).unwrap();
+        assert_eq!(base, dir.join("appsettings.json"));
+        assert_eq!(envs.len(), 1);
+        for f in ["appsettings.json", "appsettings.Production.json", "تقرير.txt", "ملف"] {
+            std::fs::remove_file(dir.join(f)).unwrap();
+        }
+        std::fs::remove_dir(&dir).unwrap();
+    }
+
     use super::*;
 
     fn layer(name: &str, text: &str) -> Layer {

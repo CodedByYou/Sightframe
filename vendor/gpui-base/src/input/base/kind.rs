@@ -414,6 +414,9 @@ pub struct EditorExtras {
     pub(crate) hover_popover: Option<HoverPopoverState>,
     pub(crate) hover_definition: HoverDefinition,
     pub(crate) context_menu_task: Task<anyhow::Result<()>>,
+    /// NotePad Pro patch: the application's say on Tab, before an inline
+    /// completion or indenting (see `EditorState::set_tab_handler`).
+    pub(crate) tab_handler: Option<crate::input::TabHandler>,
 }
 
 impl Default for EditorExtras {
@@ -430,6 +433,7 @@ impl Default for EditorExtras {
             hover_popover: None,
             hover_definition: HoverDefinition::default(),
             context_menu_task: Task::ready(Ok(())),
+            tab_handler: None,
         }
     }
 }

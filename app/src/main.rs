@@ -1,4 +1,4 @@
-//! NotePad Pro: a small, fast, fully offline editor for the files you touch
+//! Sightframe: a small, fast, fully offline editor for the files you touch
 //! during deployments (appsettings.json, web.config and friends).
 
 // A windowed app on Windows: no console window next to it (release builds;
@@ -9,24 +9,35 @@
 mod actions;
 mod chrome;
 mod compare;
+mod deploy_ui;
+mod release_ui;
 mod connstr_ui;
 mod document;
 mod extras;
+mod file_icons;
 mod find;
 mod folder_search;
 mod iis_edit;
+mod iis_history;
 mod iis_sites;
 mod iis_ui;
 mod json_highlight;
+mod json_snippets;
+mod launcher;
 mod logview;
+mod nlog_ui;
 mod opts;
 mod platform_memory;
 mod panels;
 mod probe_bidi;
+mod runtime_ui;
+mod services_ui;
 mod settings;
+mod sources_ui;
 mod theme;
 mod theme_catalog;
 mod track_ui;
+mod tree_ui;
 mod workspace;
 
 use std::path::PathBuf;
@@ -85,7 +96,7 @@ fn log_panics() {
         let thread = std::thread::current().name().unwrap_or("?").to_string();
         let trace = std::backtrace::Backtrace::force_capture();
         let entry = format!(
-            "--- NotePad Pro {} crashed (unix time {when}, thread {thread})\n{info}\n{trace}\n",
+            "--- Sightframe {} crashed (unix time {when}, thread {thread})\n{info}\n{trace}\n",
             env!("CARGO_PKG_VERSION")
         );
         use std::io::Write;
@@ -99,6 +110,17 @@ fn log_panics() {
 /// system one. On Windows always: the system caption ignores the theme and
 /// gpui shows no menu bar there. `NOTEPADPRO_CUSTOM_TITLEBAR=1` turns it on
 /// elsewhere, to check the Windows layout from a Mac.
+/// Our own title bar row: Windows (`custom_titlebar`: menus, launcher,
+/// caption buttons) and macOS (Xcode-style: traffic lights inline with the
+/// file's name and the launcher; `NOTEPADPRO_NATIVE_TITLEBAR` keeps the
+/// system's).
+pub fn own_titlebar() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        custom_titlebar() || (cfg!(target_os = "macos") && std::env::var_os("NOTEPADPRO_NATIVE_TITLEBAR").is_none())
+    })
+}
+
 pub fn custom_titlebar() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| cfg!(windows) || std::env::var_os("NOTEPADPRO_CUSTOM_TITLEBAR").is_some())
@@ -110,7 +132,7 @@ fn main() {
     let files: Vec<PathBuf> = std::env::args_os().skip(1).map(PathBuf::from).collect();
     let requests: OpenRequests = Arc::default();
 
-    let app = gpui_kit::application().with_assets(gpui_kit::assets::Assets);
+    let app = gpui_kit::application().with_assets(file_icons::AppAssets);
     {
         let requests = requests.clone();
         app.on_open_urls(move |urls| {
@@ -218,12 +240,14 @@ fn main() {
             window_bounds: Some(WindowBounds::Windowed(bounds)),
             window_min_size: Some(size(px(640.), px(400.))),
             titlebar: Some(TitlebarOptions {
-                title: Some("NotePad Pro".into()),
-                appears_transparent: custom_titlebar(),
-                traffic_light_position: custom_titlebar().then(|| point(px(9.), px(9.))),
+                title: Some("Sightframe".into()),
+                appears_transparent: own_titlebar(),
+                // In the middle of our bar (38 px on macOS, 34 elsewhere).
+                traffic_light_position: own_titlebar()
+                    .then(|| if custom_titlebar() { point(px(9.), px(9.)) } else { point(px(13.), px(12.)) }),
             }),
             // Our title bar moves the window itself (gpui_kit's TitleBar).
-            app_owns_titlebar_drag: custom_titlebar(),
+            app_owns_titlebar_drag: own_titlebar(),
             ..Default::default()
         };
         let files = files.clone();

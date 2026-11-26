@@ -12,6 +12,8 @@ path = "src/main.rs"
 
 [dependencies]
 gpui-kit = { workspace = true, features = ["syntect"] }
+# For the typing glow switch (vendor/gpui-base, patch 7).
+gpui-base = "=0.11.0"
 np-core = { workspace = true }
 np-formats = { workspace = true }
 np-diff = { workspace = true }
@@ -19,6 +21,8 @@ np-history = { workspace = true }
 np-search = { workspace = true }
 np-iis = { workspace = true }
 np-iis-manager = { workspace = true }
+np-services = { workspace = true }
+np-deploy = { workspace = true }
 np-grep = { workspace = true }
 np-track = { workspace = true }
 np-bigfile = { workspace = true }
@@ -27,6 +31,9 @@ serde = { workspace = true }
 serde_json = { workspace = true }
 dirs = { workspace = true }
 regex = { workspace = true }
+# The JSON key hint is a completion provider (vendor/gpui-base, patch 9).
+anyhow = "1"
+lsp-types = { version = "0.97.0", features = ["proposed"] }
 # Global allocator: hands freed pages back to the OS (closed tabs), on macOS and Windows.
 mimalloc = { version = "0.1.52", default-features = false }
 libmimalloc-sys = { version = "0.1", default-features = false, features = ["extended"] }
@@ -36,3 +43,6 @@ libmimalloc-sys = { version = "0.1", default-features = false, features = ["exte
 objc2 = "0.6"
 raw-window-handle = "0.6"
 
+
+[dev-dependencies]
+tempfile = { workspace = true }

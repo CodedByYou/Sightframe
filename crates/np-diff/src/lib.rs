@@ -107,17 +107,134 @@ pub fn full_context_patch(left: &str, right: &str, file_name: &str) -> Option<St
     if left == right {
         return None;
     }
+    full_context_patch_and_words(left, right, file_name).map(|(patch, _)| patch)
+}
+
+/// The words that differ inside one edited line, as byte ranges on each side.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WordChange {
+    /// 0-based line numbers.
+    pub left_line: usize,
+    pub right_line: usize,
+    pub left: Vec<Range<usize>>,
+    pub right: Vec<Range<usize>>,
+}
+
+/// Lines sharing less than this much are shown as whole-line changes: marking
+/// nearly every word says nothing.
+const MIN_WORD_SIMILARITY: f32 = 0.25;
+
+/// Lines longer than this are not compared word by word.
+const MAX_WORD_LINE: usize = 4000;
+
+/// The changed words of each edited line: every removed line paired with the
+/// added line that replaces it, in order, as [`full_context_patch`] (and a
+/// patch viewer) pairs them. `false` → `true` marks the two words; `db-a` →
+/// `db-b` marks only `a` and `b`.
+pub fn changed_words(left: &str, right: &str) -> Vec<WordChange> {
+    words_of(&TextDiff::from_lines(left, right), left, right)
+}
+
+/// [`full_context_patch`] and [`changed_words`] from one line diff.
+pub fn full_context_patch_and_words(left: &str, right: &str, file_name: &str) -> Option<(String, Vec<WordChange>)> {
+    if left == right {
+        return None;
+    }
     let name: String = file_name
         .chars()
         .map(|c| if c.is_whitespace() { '_' } else { c })
         .collect();
     let radius = left.lines().count().max(right.lines().count()) + 1;
-    let body = TextDiff::from_lines(left, right)
+    let diff = TextDiff::from_lines(left, right);
+    let patch = diff
         .unified_diff()
         .context_radius(radius)
         .header(&format!("a/{name}"), &format!("b/{name}"))
         .to_string();
-    Some(body)
+    let words = words_of(&diff, left, right);
+    Some((patch, words))
+}
+
+fn words_of(diff: &TextDiff<'_, '_, '_, str>, left: &str, right: &str) -> Vec<WordChange> {
+    let (old, new): (Vec<&str>, Vec<&str>) = (
+        left.split_inclusive('\n').collect(),
+        right.split_inclusive('\n').collect(),
+    );
+    let mut out = Vec::new();
+    for op in diff.ops() {
+        if op.tag() != DiffTag::Replace {
+            continue;
+        }
+        let (o, n) = (op.old_range(), op.new_range());
+        for (l, r) in o.zip(n) {
+            let (Some(a), Some(b)) = (old.get(l), new.get(r)) else {
+                continue;
+            };
+            let (a, b) = (a.trim_end_matches(['\n', '\r']), b.trim_end_matches(['\n', '\r']));
+            if a.len() > MAX_WORD_LINE || b.len() > MAX_WORD_LINE {
+                continue;
+            }
+            let (lr, rr) = changed_runs(a, b);
+            if !lr.is_empty() || !rr.is_empty() {
+                out.push(WordChange { left_line: l, right_line: r, left: lr, right: rr });
+            }
+        }
+    }
+    out
+}
+
+/// Byte ranges that differ between two one-line texts, on each side, at word
+/// granularity. Runs separated only by whitespace merge into one; whitespace
+/// alone never counts as a change. Empty when the texts have too little in
+/// common for word marks to help.
+pub fn changed_runs(old: &str, new: &str) -> (Vec<Range<usize>>, Vec<Range<usize>>) {
+    if old.len() > MAX_WORD_LINE || new.len() > MAX_WORD_LINE {
+        return (Vec::new(), Vec::new());
+    }
+    let diff = TextDiff::from_unicode_words(old, new);
+    if diff.ratio() < MIN_WORD_SIMILARITY {
+        return (Vec::new(), Vec::new());
+    }
+    fn push(runs: &mut Vec<Range<usize>>, range: Range<usize>, text: &str) {
+        if text[range.clone()].trim().is_empty() {
+            return;
+        }
+        if let Some(last) = runs.last_mut()
+            && text[last.end..range.start].trim().is_empty()
+        {
+            last.end = range.end;
+            return;
+        }
+        runs.push(range);
+    }
+    let (mut l, mut r) = (Vec::new(), Vec::new());
+    let (mut lo, mut ro) = (0usize, 0usize);
+    for change in diff.iter_all_changes() {
+        let len = change.value().len();
+        match change.tag() {
+            similar::ChangeTag::Equal => {
+                lo += len;
+                ro += len;
+            }
+            similar::ChangeTag::Delete => {
+                push(&mut l, lo..lo + len, old);
+                lo += len;
+            }
+            similar::ChangeTag::Insert => {
+                push(&mut r, ro..ro + len, new);
+                ro += len;
+            }
+        }
+    }
+    // Every word changed on both sides: the line colour already says so.
+    let covers = |runs: &[Range<usize>], text: &str| {
+        let t = text.trim();
+        runs.len() == 1 && text[runs[0].clone()].trim() == t
+    };
+    if covers(&l, old) && covers(&r, new) {
+        return (Vec::new(), Vec::new());
+    }
+    (l, r)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -321,6 +438,24 @@ pub fn mask(value: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn changed_words_mark_only_what_differs() {
+        let a = "<aspNetCore stdoutLogEnabled=\"false\" hostingModel=\"inprocess\" />\n<same />\n";
+        let b = "<aspNetCore stdoutLogEnabled=\"true\" hostingModel=\"outofprocess\" />\n<same />\n";
+        let w = super::changed_words(a, b);
+        assert_eq!(w.len(), 1);
+        let (l, r) = (&w[0].left, &w[0].right);
+        let at = |t: &str, rs: &[std::ops::Range<usize>]| rs.iter().map(|x| t[x.clone()].to_string()).collect::<Vec<_>>();
+        assert_eq!(at(a, l), ["false", "inprocess"]);
+        assert_eq!(at(b, r), ["true", "outofprocess"]);
+        let (l, r) = super::changed_runs("Server=db-a;Database=Shop", "Server=db-b;Database=Shop");
+        assert_eq!((&"Server=db-a;Database=Shop"[l[0].clone()], &"Server=db-b;Database=Shop"[r[0].clone()]), ("a", "b"));
+        // Nothing in common: no word marks, the line colour says it all.
+        assert_eq!(super::changed_runs("alpha beta", "gamma delta"), (vec![], vec![]));
+        // Added or removed lines are not paired.
+        assert!(super::changed_words("x\n", "x\ny\n").is_empty());
+    }
+
     use super::*;
 
     #[test]

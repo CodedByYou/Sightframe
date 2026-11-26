@@ -41,10 +41,10 @@ enum Ev {
 }
 
 /// An element as the walker sees it.
-struct Elem {
-    name: String,
-    attrs: Vec<(String, String)>,
-    offset: usize,
+pub(crate) struct Elem {
+    pub(crate) name: String,
+    pub(crate) attrs: Vec<(String, String)>,
+    pub(crate) offset: usize,
 }
 
 /// A well-formedness error: what, exactly where, and a second place that
@@ -234,14 +234,21 @@ fn s(bytes: &[u8]) -> String {
 }
 
 /// Callbacks fired while walking a well-formed document.
-trait Visitor {
+pub(crate) trait Visitor {
     fn open(&mut self, _e: &Elem, _empty: bool) {}
-    fn close(&mut self) {}
+    /// `end`: the byte just past the element (its end tag, or `/>`).
+    fn close(&mut self, _end: usize) {}
     fn text(&mut self, _text: &str, _offset: usize) {}
 }
 
 struct NoVisitor;
 impl Visitor for NoVisitor {}
+
+/// Walk a well-formed document with `visitor` (attribute values unescaped,
+/// text raw). False when it is not well-formed.
+pub(crate) fn visit(src: &str, visitor: &mut dyn Visitor) -> bool {
+    walk(src, visitor).is_ok()
+}
 
 /// Walk the document, collecting events. Returns the first well-formedness
 /// error as `(offset, message)`.
@@ -368,7 +375,7 @@ fn walk(src: &str, visitor: &mut dyn Visitor) -> Result<Vec<Ev>, XmlError> {
                     }
                 }
                 visitor.open(&el, true);
-                visitor.close();
+                visitor.close(tag_end);
                 events.push(Ev::Empty { raw: s(&e) });
             }
             Event::End(e) => {
@@ -411,7 +418,7 @@ fn walk(src: &str, visitor: &mut dyn Visitor) -> Result<Vec<Ev>, XmlError> {
                     }
                 }
                 stack.pop();
-                visitor.close();
+                visitor.close(reader.buffer_position() as usize);
                 events.push(Ev::End { name });
             }
         }
@@ -651,7 +658,7 @@ impl Visitor for LintAdapter<'_> {
         self.inner.open(e, empty);
         self.empties.push(empty);
     }
-    fn close(&mut self) {
+    fn close(&mut self, _end: usize) {
         if let Some(empty) = self.empties.pop()
             && !empty
         {
@@ -748,6 +755,7 @@ pub fn flatten(src: &str) -> Result<Vec<Entry>, Issue> {
         stack: Vec::new(),
         out: Vec::new(),
         elements: Vec::new(),
+        spans: Vec::new(),
     };
     walk(src, &mut f).map_err(|e| e.into_issue(src, &index))?;
     Ok(f.out)
@@ -755,6 +763,8 @@ pub fn flatten(src: &str) -> Result<Vec<Entry>, Issue> {
 
 struct Frame {
     path: String,
+    /// Index of this element in `Flattener::elements`.
+    element: usize,
     counts: HashMap<String, usize>,
     has_content: bool,
     line: usize,
@@ -767,11 +777,14 @@ struct Flattener<'a> {
     out: Vec<Entry>,
     /// Every element: (path, byte range of its start tag `<…>`).
     elements: Vec<(String, std::ops::Range<usize>)>,
+    /// Every element's whole byte range, from `<` to the end of its end tag,
+    /// in the same order as `elements`.
+    spans: Vec<std::ops::Range<usize>>,
 }
 
 /// Byte range of a start tag beginning at `start` (`<` … `>`), honouring
 /// quotes so a `>` inside an attribute value does not end it.
-fn tag_range(src: &str, start: usize) -> std::ops::Range<usize> {
+pub(crate) fn tag_range(src: &str, start: usize) -> std::ops::Range<usize> {
     let bytes = src.as_bytes();
     let mut quote: Option<u8> = None;
     let mut i = start;
@@ -788,7 +801,7 @@ fn tag_range(src: &str, start: usize) -> std::ops::Range<usize> {
 }
 
 /// Byte range of the value of attribute `name` inside the tag at `tag`.
-fn attr_value_span(
+pub(crate) fn attr_value_span(
     src: &str,
     tag: std::ops::Range<usize>,
     name: &str,
@@ -846,7 +859,9 @@ impl Visitor for Flattener<'_> {
             None => segment,
         };
         let tag = tag_range(self.src, e.offset);
+        let element = self.elements.len();
         self.elements.push((path.clone(), tag.clone()));
+        self.spans.push(tag.clone());
         let mut has_content = false;
         for (k, v) in &e.attrs {
             if ident.is_some_and(|(ik, _)| ik == k) {
@@ -865,6 +880,7 @@ impl Visitor for Flattener<'_> {
         }
         self.stack.push(Frame {
             path,
+            element,
             counts: HashMap::new(),
             has_content,
             line,
@@ -889,10 +905,12 @@ impl Visitor for Flattener<'_> {
         }
     }
 
-    fn close(&mut self) {
-        if let Some(frame) = self.stack.pop()
-            && !frame.has_content
-        {
+    fn close(&mut self, end: usize) {
+        let Some(frame) = self.stack.pop() else {
+            return;
+        };
+        self.spans[frame.element].end = end;
+        if !frame.has_content {
             self.out.push(Entry {
                 path: frame.path,
                 value: String::new(),
@@ -959,6 +977,45 @@ pub fn sections(src: &str) -> Vec<String> {
         .collect()
 }
 
+/// Every element's path and whole byte range (`<tag …>` to the end of its end
+/// tag, or `<tag …/>`), in document order.
+pub(crate) fn element_spans(src: &str) -> Option<Vec<(String, std::ops::Range<usize>)>> {
+    let index = LineIndex::new(src);
+    let mut f = Flattener {
+        src,
+        index: &index,
+        stack: Vec::new(),
+        out: Vec::new(),
+        elements: Vec::new(),
+        spans: Vec::new(),
+    };
+    walk(src, &mut f).ok()?;
+    Some(f.elements.into_iter().map(|(p, _)| p).zip(f.spans).collect())
+}
+
+/// Byte range of the whole element at `path` (a section such as
+/// `configuration/system.webServer`, or deeper), compared without regard to
+/// case.
+pub fn element_span(src: &str, path: &str) -> Option<std::ops::Range<usize>> {
+    element_spans(src)?
+        .into_iter()
+        .find(|(p, _)| p.eq_ignore_ascii_case(path))
+        .map(|(_, r)| r)
+}
+
+/// The innermost element holding all of `range` (a selection, or a caret when
+/// empty): its path and whole byte range.
+pub fn element_at(
+    src: &str,
+    range: std::ops::Range<usize>,
+) -> Option<(String, std::ops::Range<usize>)> {
+    // Elements come in document order, so the last one that contains the
+    // range is the innermost.
+    element_spans(src)?
+        .into_iter()
+        .rfind(|(_, r)| r.start <= range.start && range.end <= r.end && range.start < r.end)
+}
+
 fn flatten_with_elements(src: &str) -> Result<(Vec<Entry>, Vec<ElementTag>), String> {
     let index = LineIndex::new(src);
     let mut f = Flattener {
@@ -967,6 +1024,7 @@ fn flatten_with_elements(src: &str) -> Result<(Vec<Entry>, Vec<ElementTag>), Str
         stack: Vec::new(),
         out: Vec::new(),
         elements: Vec::new(),
+        spans: Vec::new(),
     };
     walk(src, &mut f).map_err(|e| e.message)?;
     Ok((f.out, f.elements))
@@ -1023,6 +1081,23 @@ pub fn set_value(src: &str, path: &str, value: &str) -> Result<String, String> {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn element_at_finds_the_element_around_a_selection() {
+        let src = "<configuration>\n  <appSettings>\n    <add key=\"A\" value=\"1\" />\n  </appSettings>\n  <system.webServer>\n    <handlers><clear /></handlers>\n  </system.webServer>\n</configuration>\n";
+        let at = |needle: &str| src.find(needle).unwrap();
+        let (path, r) = super::element_at(src, at("key")..at("key")).unwrap();
+        assert_eq!(path, "configuration/appSettings/add[@key=A]");
+        assert_eq!(&src[r], "<add key=\"A\" value=\"1\" />");
+        let (path, r) = super::element_at(src, at("<handlers>")..at("</system")).unwrap();
+        assert_eq!(path, "configuration/system.webServer");
+        assert!(src[r.clone()].starts_with("<system.webServer>") && src[r].ends_with("</system.webServer>"));
+        assert_eq!(
+            super::element_span(src, "Configuration/System.WebServer/Handlers").map(|r| &src[r]),
+            Some("<handlers><clear /></handlers>")
+        );
+        assert_eq!(super::element_span(src, "configuration/nope"), None);
+    }
     use super::*;
 
     const WEB_CONFIG: &str = r#"<?xml version="1.0" encoding="utf-8"?>

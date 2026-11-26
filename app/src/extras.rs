@@ -191,6 +191,33 @@ impl Workspace {
         window.open_dialog(cx, move |dialog, _, _| dialog.title("Themes").w(px(830.)).child(catalog.clone()));
     }
 
+    /// Help ▸ About Sightframe: the icon, the version and where its data is.
+    pub(crate) fn about_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let config = np_core::app_dir(np_core::AppDir::Config).map(|p| p.display().to_string()).unwrap_or_default();
+        window.open_dialog(cx, move |dialog, _, cx| {
+            let theme = cx.theme();
+            dialog.w(px(440.)).child(
+                v_flex()
+                    .items_center()
+                    .gap_2()
+                    .py_4()
+                    .child(img("np-icons/app-icon.png").size(px(96.)))
+                    .child(div().text_xl().font_weight(FontWeight::SEMIBOLD).child("Sightframe"))
+                    .child(div().text_sm().text_color(theme.muted_foreground).child(format!("Version {}", env!("CARGO_PKG_VERSION"))))
+                    .child(div().text_sm().child("Look first. Change safely."))
+                    .child(
+                        div()
+                            .pt_3()
+                            .text_xs()
+                            .text_color(theme.muted_foreground)
+                            .text_center()
+                            .child("Runs offline: nothing is sent anywhere, nothing is installed."),
+                    )
+                    .child(div().text_xs().text_color(theme.muted_foreground).text_center().child(format!("Settings and history: {config}"))),
+            )
+        });
+    }
+
     // ----- font size -------------------------------------------------------------------
 
     pub(crate) fn editor_font_size(&self, cx: &App) -> Pixels {
@@ -307,7 +334,7 @@ impl Workspace {
                         .child(
                             v_flex()
                                 .gap_1()
-                                .child(div().text_xl().font_weight(FontWeight::SEMIBOLD).child("NotePad Pro"))
+                                .child(div().text_xl().font_weight(FontWeight::SEMIBOLD).child("Sightframe"))
                                 .child(div().text_sm().text_color(muted).child(
                                     "Start typing, or open a config file. Everything stays on this machine.",
                                 )),
@@ -633,14 +660,14 @@ pub(crate) fn render_folders(ws: &Workspace, cx: &mut Context<Workspace>) -> Opt
 
 // ----- Windows Explorer integration ------------------------------------------------------
 
-/// Extensions NotePad Pro offers itself for in "Open with".
+/// Extensions Sightframe offers itself for in "Open with".
 #[cfg_attr(not(windows), allow(dead_code))]
 pub const WINDOWS_EXTENSIONS: [&str; 10] = [
     ".config", ".json", ".xml", ".yaml", ".yml", ".txt", ".ini", ".env", ".toml", ".log",
 ];
 
 /// `reg.exe` commands that add (or with `remove`, delete) per-user Explorer
-/// entries: "Open with NotePad Pro" on files and folders, and NotePad Pro in
+/// entries: "Open with Sightframe" on files and folders, and Sightframe in
 /// the "Open with" list for config extensions. Per-user (HKCU): no admin.
 #[cfg_attr(not(windows), allow(dead_code))]
 pub fn windows_registry_commands(exe: &str, remove: bool) -> Vec<Vec<String>> {
@@ -652,17 +679,17 @@ pub fn windows_registry_commands(exe: &str, remove: bool) -> Vec<Vec<String>> {
     let keys = [
         (
             format!(r"{classes}\*\shell\NotePadPro"),
-            "Open with NotePad Pro",
+            "Open with Sightframe",
             open_file.clone(),
         ),
         (
             format!(r"{classes}\Directory\shell\NotePadPro"),
-            "Open folder in NotePad Pro",
+            "Open folder in Sightframe",
             open_dir.clone(),
         ),
         (
             format!(r"{classes}\Directory\Background\shell\NotePadPro"),
-            "Open folder in NotePad Pro",
+            "Open folder in Sightframe",
             open_dir,
         ),
     ];
@@ -702,7 +729,7 @@ pub fn windows_registry_commands(exe: &str, remove: bool) -> Vec<Vec<String>> {
         &progid,
         "/ve",
         "/d",
-        "Config file (NotePad Pro)",
+        "Config file (Sightframe)",
         "/f",
     ]));
     out.push(s(&[
@@ -762,10 +789,10 @@ impl Workspace {
             if failed > 0 {
                 self.notify_error(format!("{failed} registry change(s) failed."), window, cx);
             } else if remove {
-                self.notify_info("Removed NotePad Pro from the Explorer menu.", window, cx);
+                self.notify_info("Removed Sightframe from the Explorer menu.", window, cx);
             } else {
                 self.notify_info(
-                    "Added “Open with NotePad Pro” to Explorer (on Windows 11 it is under “Show more options”). To make it the default for .config or .json, use Settings ▸ Default apps.",
+                    "Added “Open with Sightframe” to Explorer (on Windows 11 it is under “Show more options”). To make it the default for .config or .json, use Settings ▸ Default apps.",
                     window,
                     cx,
                 );
@@ -792,7 +819,7 @@ impl Workspace {
         }
         #[cfg(not(windows))]
         self.notify_info(
-            "On macOS: select a .config or .json file in Finder, Get Info ▸ Open with ▸ NotePad Pro ▸ Change All.",
+            "On macOS: select a .config or .json file in Finder, Get Info ▸ Open with ▸ Sightframe ▸ Change All.",
             window,
             cx,
         );

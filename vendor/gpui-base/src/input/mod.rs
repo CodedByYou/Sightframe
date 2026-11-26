@@ -37,6 +37,9 @@ mod inline_tokens;
 mod input;
 #[path = "base/token_presentation.rs"]
 mod token_presentation;
+// NotePad Pro patch: typing glow (vendor/gpui-base/PATCHES.md, 7).
+#[path = "base/typing_glow.rs"]
+pub(crate) mod typing_glow;
 pub use inline_tokens::{InlineToken, InlineTokenError, InlineTokenSpan, InputContent};
 pub(crate) use token_presentation::InlineTokenPresentation;
 pub use token_presentation::{
@@ -88,6 +91,7 @@ pub(crate) fn init(cx: &mut App) {
 pub use crate::number_input::{NumberInputEvent, NumberStep};
 pub use base::{InputBase, InputContextMenuCapabilities, InputStyles};
 pub use blink_cursor::CursorBlink;
+pub use typing_glow::TypingGlow;
 pub use cursor::Selection;
 pub use decorations::{
     GutterDecoration, GutterDecorationCollection, OverviewRulerDecoration,
@@ -99,7 +103,7 @@ pub use diagnostics::{
     DiagnosticSummary, DiagnosticTag, RelatedInformation,
 };
 pub use display_map::{BufferPoint, DisplayMap, DisplayPoint, FoldRange, WrappingIndent};
-pub use editor::{Editor, EditorLineNumberRenderer, EditorState};
+pub use editor::{Editor, EditorLineNumberRenderer, EditorState, TabEdit, TabHandler};
 pub use highlighting::{
     DiagnosticColors, FoldIconRenderer, FoldPlaceholderRenderer, HighlightStyleResolver,
     InputEditorStyle, InputHighlighter, InputHighlighterFactory, SharedHighlightStyleResolver,

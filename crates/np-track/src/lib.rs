@@ -238,28 +238,32 @@ pub fn list_files(root: &Path, rules: &Rules, limit: usize) -> Vec<String> {
     const MAX_VISITS: usize = 50_000;
     let mut visits = 0usize;
     let mut out = Vec::new();
-    let mut stack = vec![root.to_path_buf()];
-    while let Some(dir) = stack.pop() {
+    // Breadth first, in name order: a list cut at `limit` keeps the top
+    // levels and the first folders by name (not whichever came up first).
+    let mut queue = std::collections::VecDeque::from([root.to_path_buf()]);
+    while let Some(dir) = queue.pop_front() {
         let Ok(entries) = fs::read_dir(&dir) else {
             continue;
         };
-        for entry in entries.flatten() {
+        let mut entries: Vec<_> = entries.flatten().collect();
+        entries.sort_by_key(|e| e.file_name().to_string_lossy().to_lowercase());
+        for entry in entries {
             visits += 1;
             if visits > MAX_VISITS {
-                stack.clear();
+                queue.clear();
                 break;
             }
             let Ok(ft) = entry.file_type() else { continue };
             let name = entry.file_name().to_string_lossy().into_owned();
             if ft.is_dir() && !ft.is_symlink() {
                 if !rules.skips_dir(&name) {
-                    stack.push(entry.path());
+                    queue.push_back(entry.path());
                 }
             } else if ft.is_file() && rules.tracks_file(&name) {
                 out.push(rel_path(root, &entry.path()));
                 if out.len() >= limit {
-                    out.sort();
-                    return out;
+                    queue.clear();
+                    break;
                 }
             }
         }

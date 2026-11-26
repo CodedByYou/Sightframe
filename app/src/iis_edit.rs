@@ -638,7 +638,7 @@ impl Render for IisEdit {
             let mut commands = script(&changes);
             if let Some((path, sections)) = &edit {
                 commands.push_str(&format!(
-                    "REM Not in this script: {} wraps <{}> in <location path=\".\" inheritInChildApplications=\"false\"> (done by NotePad Pro, saved with a History snapshot).\r\n",
+                    "REM Not in this script: {} wraps <{}> in <location path=\".\" inheritInChildApplications=\"false\"> (done by Sightframe, saved with a History snapshot).\r\n",
                     path.display(),
                     sections.join(">, <")
                 ));
@@ -705,7 +705,7 @@ impl Render for IisEdit {
                 })
                 .when(needs_admin, |el| {
                     el.child(div().text_sm().text_color(theme.warning).child(
-                        "Changing IIS needs administrator rights: copy the commands, or restart NotePad Pro as administrator.",
+                        "Changing IIS needs administrator rights: copy the commands, or restart Sightframe as administrator.",
                     ))
                 })
                 .child(
@@ -1083,6 +1083,41 @@ impl Workspace {
             ("move", to) => {
                 if let Some(app) = first_app {
                     self.iis_review(vec![Change::MoveApp { app, to_pool: to.to_string() }], window, cx)
+                }
+            }
+            ("releases", _) => {
+                if let Some(app) = first_app {
+                    self.iis_use_releases(app, window, cx);
+                }
+            }
+            ("unreleases", _) => {
+                if let Some(app) = first_app {
+                    self.iis_stop_releases(app, window, cx);
+                }
+            }
+            // `sitetab:Api,Reports`: those sites in tabs of their own.
+            ("sitetab", sites) => {
+                for site in sites.split(',').filter(|s| !s.is_empty()) {
+                    self.iis_open_site_tab(site.to_string(), window, cx);
+                }
+            }
+            ("inspect", _) => {
+                if let Some(app) = first_app {
+                    self.iis_select_app(app.clone(), cx);
+                    self.iis_health_check(app, cx);
+                }
+            }
+            ("logs", _) => {
+                if let Some(app) = first_app {
+                    self.iis_check_logs(app, cx);
+                }
+            }
+            ("deploy", package) => {
+                if let Some(app) = first_app {
+                    self.iis_deploy(app, window, cx);
+                    if !package.is_empty() {
+                        crate::deploy_ui::probe_package(package.to_string(), window, cx);
+                    }
                 }
             }
             ("preload", _) => {

@@ -42,7 +42,12 @@ changes. Search for "NotePad Pro patch" to find them.
    a message disappears as an HTML tag) over the line. A builder switch
    `builtin_diagnostic_popover(false)` keeps it from that popover, and
    `hovered_diagnostic()` returns it regardless, so the application can show
-   it its own way. Default unchanged (on).
+   it its own way. Default unchanged (on). A pointer past the end of a line
+   resolves to the line's last character, so a squiggle there (a trailing
+   comma) counted as hovered while the pointer was in empty space far to the
+   right: only the squiggle's own bounds count now (lines spanning several
+   lines still go by offset), and `hovered_diagnostic_bounds()` gives where it
+   is, so the application anchors its card under it.
 
 To move to a newer gpui-base: re-apply these changes to the new version (or
 drop them if upstream fixed the problem) and update this file.
@@ -61,6 +66,56 @@ drop them if upstream fixed the problem) and update this file.
 ## Tests
 
 `scripts/vendor_tests.sh` runs this crate's full suite (and gpui-pre's). With
-all four patches: 1,804 passed, 0 failed (cursor and selection across wrapped
-lines, folding, undo/redo, resizing with wrap, and the new tests for compact
-per-line records, including lengths past 32 bits saturating).
+all ten patches: 1,809 passed, 0 failed (cursor and selection across wrapped
+lines, folding, undo/redo, resizing with wrap, the new tests for compact
+per-line records, including lengths past 32 bits saturating, and for fold
+ranges across edits).
+
+7. **Typing glow** (new `src/input/base/typing_glow.rs`; hooks in
+   `input/base/state.rs`, `input/base/element.rs`, `input/mod.rs`). Optional
+   and off unless the application sets the `TypingGlow(true)` global; never
+   with reduced motion. A letter typed through the platform input path (not
+   a paste, an undo, an IME composition or an edit by the application)
+   lights its line: a soft haze, a thin blurred streak and a bright core
+   under the text, with a cool fringe on the left and a warm one on the
+   right and a short horizontal smear, all fading out over about a third of
+   a second (faster typing keeps it brighter). The new letter arrives as a
+   pale, wide ghost sliding in from the right over 170 ms while the real
+   glyph fades in (its run's colour, `layout_lines`' new `fade` argument),
+   and the caret glows. A single caret glides (90 ms) to where it goes, in
+   text coordinates so scrolling carries it; jumps of more than 6 lines or
+   480 px are not glided. Frames are requested only while one of these is
+   moving, so an idle editor does no extra work. With the global off,
+   nothing is recorded and rendering is unchanged.
+
+8. **Fold ranges survive typing** (`src/input/editor/display_map/fold_map.rs`,
+   `src/input/base/state.rs`). An edit dropped every fold range it touched,
+   including all the ranges around it up to the document's root, so the
+   fold arrows disappeared while typing. Now ranges around an edit stretch
+   with it, and an edit within one line (typing, Enter) keeps the ranges that
+   start or end on that line; only an edit over several lines drops the
+   ranges starting or ending inside it. A range the highlighter supplies
+   for an edit replaces a kept one with the same start. Folded ranges keep
+   the old rule (an edit they touch unfolds them, so an undo or a replace in
+   hidden lines shows its result), except typing on a fold's first or last
+   line that adds no line. When fold candidates are replaced, a fold that is
+   kept takes the new range's end. `set_external_fold_candidates` lets the application supply
+   all ranges (NotePad Pro works them out after each edit): edits then only
+   shift them and the highlighter is not asked, until the highlighter
+   changes. Five new tests.
+
+9. **Tab for the application first** (`src/input/editor/mod.rs`,
+   `src/input/base/kind.rs`, exported from `src/input/mod.rs`).
+   `EditorState::set_tab_handler` takes a function of the text and the
+   selection that may return a `TabEdit` (replace a range, then put the caret
+   somewhere), run when Tab is pressed before an inline completion is
+   accepted or the line indented; `None` leaves Tab to the editor, and with
+   several cursors it is not asked. NotePad Pro uses it for JSON: start the
+   next key after a comma, jump from a key to its value. No handler (the
+   default): Tab is unchanged.
+
+10. **A key the completion menu takes stops there** (`src/input/editor/mod.rs`,
+    `EditorMode::handle_context_menu_action`). gpui-component's completion
+    menu calls `propagate()` even for the keys it handles, so Enter on a menu
+    item was also typed as a newline after the inserted completion. When the
+    menu reports it handled the key, the editor now stops propagation.

@@ -193,7 +193,7 @@ pub fn error_message(stdout: &str, stderr: &str) -> String {
         let end = rest.rfind(')').unwrap_or(rest.len());
         let msg = rest[..end].trim().trim_end_matches('.').trim();
         if msg.contains("insufficient permissions") || msg.contains("Access is denied") {
-            return "IIS needs administrator rights for this. Restart NotePad Pro as administrator.".into();
+            return "IIS needs administrator rights for this. Restart Sightframe as administrator.".into();
         }
         return format!("{msg}.");
     }
@@ -248,6 +248,17 @@ pub fn perform(source: &Source, server: &mut Server, action: Action, name: &str)
         appcmd(&args)?;
     }
     action.apply(server, name);
+    Ok(())
+}
+
+/// Start, stop or recycle on IIS only (a worker thread that holds no copy of
+/// the server); the demo does nothing.
+pub fn run_action(source: &Source, action: Action, name: &str) -> Result<(), String> {
+    if let Source::Appcmd = source {
+        let args = action.appcmd_args(name);
+        let args: Vec<&str> = args.iter().map(String::as_str).collect();
+        appcmd(&args)?;
+    }
     Ok(())
 }
 

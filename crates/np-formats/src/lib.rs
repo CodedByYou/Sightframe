@@ -9,12 +9,20 @@
 //!   (duplicate `appSettings` keys and connection-string names), and a
 //!   flattener keyed by `key`/`name` attributes.
 
+pub mod config_sources;
 pub mod connstr;
+pub mod endpoints;
 pub mod webconfig;
+pub mod webconfig_cmd;
 pub mod explain;
 pub mod json;
 pub mod json_stream;
+pub mod json_tab;
 pub mod layers;
+pub mod nlog;
+pub mod nlog_edit;
+pub mod outline;
+pub mod runtime;
 pub mod xml;
 pub mod yaml;
 

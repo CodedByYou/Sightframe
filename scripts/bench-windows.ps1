@@ -1,13 +1,13 @@
-# Compare NotePad Pro with Windows Notepad: time until each shows its main
+# Compare Sightframe with Windows Notepad: time until each shows its main
 # window (not "file fully loaded"), and its working set.
 #
 # Valid for classic notepad.exe (Windows Server, Windows 10). On Windows 11 the
 # Store Notepad may hand the file to an already-running process, which makes
 # its numbers meaningless: close all Notepad windows first, and prefer a
-# server. For NotePad Pro alone, NOTEPADPRO_STARTUP_PROBE=1 prints exact
+# server. For Sightframe alone, NOTEPADPRO_STARTUP_PROBE=1 prints exact
 # startup_ms / ready_ms. Run on the Windows machine:
 #   powershell -ExecutionPolicy Bypass -File scripts\bench-windows.ps1 -NotePadPro C:\path\notepadpro.exe -File C:\path\appsettings.json
-# Repeat with a big log (100 MB, 1.5 GB) to see the difference grow: NotePad Pro
+# Repeat with a big log (100 MB, 1.5 GB) to see the difference grow: Sightframe
 # opens logs over 8 MB in its large-file viewer, which reads only what is shown.
 param(
     [Parameter(Mandatory = $true)][string]$NotePadPro,

@@ -1,0 +1,3 @@
+2026-11-25 18:00:01.120 [INF] Worker started. Polling the orders queue every 5 s.
+2026-11-25 18:00:06.201 [INF] Processed 12 orders.
+2026-11-25 18:00:11.388 [WRN] Queue latency 2.3 s.

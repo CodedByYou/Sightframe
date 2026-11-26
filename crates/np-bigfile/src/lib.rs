@@ -436,6 +436,14 @@ impl BigFile {
                 let piece = &buf[seg_start..n];
                 current.extend_from_slice(&piece[..piece.len().min(room)]);
                 truncated |= piece.len() > room;
+                // The last line wanted is already cut: what is shown is
+                // known, so do not read the rest of a 500 MB line for it.
+                if truncated && out.len() + 1 == count {
+                    let mut line = self.decode(&current);
+                    line.push('…');
+                    out.push(line);
+                    return Ok(out);
+                }
             }
             offset += n as u64;
         }
@@ -448,6 +456,102 @@ impl BigFile {
             out.push(line);
         }
         Ok(out)
+    }
+
+    /// For a line longer than a row shows ([`MAX_LINE_BYTES`]) whose first
+    /// match of `re` lies past that: the text around the match (`before`
+    /// bytes ahead of it, `after` bytes after), with "…" where the line goes
+    /// on, so the row can show what was found near its start. `None` when the match is already in view, the
+    /// line does not match, or the file is not UTF-8. Reads only that line,
+    /// up to the match.
+    pub fn match_window(
+        &self,
+        line: u64,
+        re: &regex::bytes::Regex,
+        before: usize,
+        after: usize,
+        cancel: &AtomicBool,
+    ) -> io::Result<Option<String>> {
+        if self.encoding != Encoding::Utf8 || line >= self.line_count() {
+            return Ok(None);
+        }
+        let (mut offset, file_len) = {
+            let s = self.state.lock().unwrap();
+            match s.block_starts.get((line / BLOCK) as usize) {
+                Some(o) => (*o, s.file_len),
+                None => return Ok(None),
+            }
+        };
+        let handle = self.handle();
+        let mut buf = vec![0u8; CHUNK];
+        // To the start of the line.
+        let mut skip = line % BLOCK;
+        while skip > 0 && offset < file_len {
+            let n = read_at(&handle, &mut buf, offset)?;
+            if n == 0 {
+                return Ok(None);
+            }
+            let mut i = 0;
+            while skip > 0 {
+                match memchr::memchr(b'\n', &buf[i..n]) {
+                    Some(p) => {
+                        i += p + 1;
+                        skip -= 1;
+                    }
+                    None => {
+                        i = n;
+                        break;
+                    }
+                }
+            }
+            offset += i as u64;
+        }
+        let line_start = offset;
+        // Through the line in chunks that overlap, so a match across two
+        // chunks is still found.
+        const OVERLAP: usize = 4 * 1024;
+        let mut at = line_start;
+        loop {
+            if cancel.load(Ordering::Relaxed) || at >= file_len {
+                return Ok(None);
+            }
+            let n = read_at(&handle, &mut buf, at)?;
+            if n == 0 {
+                return Ok(None);
+            }
+            let end_of_line = memchr::memchr(b'\n', &buf[..n]);
+            let hay = &buf[..end_of_line.unwrap_or(n)];
+            if let Some(m) = re.find(hay) {
+                let m_start = at + m.start() as u64;
+                if m_start + (m.len() as u64) < line_start + MAX_LINE_BYTES as u64 - 64 {
+                    return Ok(None); // already on screen
+                }
+                let from = m_start.saturating_sub(before as u64).max(line_start);
+                let mut win = vec![0u8; (m_start - from) as usize + m.len() + after];
+                let got = read_at(&handle, &mut win, from)?;
+                let mut win = &win[..got];
+                let mut more = true;
+                if let Some(nl) = memchr::memchr(b'\n', win) {
+                    win = &win[..nl];
+                    more = false;
+                }
+                let mut text = String::from_utf8_lossy(win).into_owned();
+                // Cut lossy halves of characters at the edges.
+                text = text.trim_matches('\u{FFFD}').to_string();
+                if from > line_start {
+                    text.insert(0, '…');
+                }
+                if more && from + (got as u64) < file_len {
+                    text.push('…');
+                }
+                return Ok(Some(text));
+            }
+            match end_of_line {
+                Some(_) => return Ok(None),
+                None if n > OVERLAP => at += (n - OVERLAP) as u64,
+                None => return Ok(None),
+            }
+        }
     }
 
     /// Line numbers (0-based) of lines matching `re`, the way ripgrep does it:
@@ -633,11 +737,15 @@ impl BigFile {
         let mut current: Vec<u8> = Vec::new();
         let mut buf = vec![0u8; 4 * CHUNK];
         let check = |bytes: &[u8], line: u64, out: &mut Vec<u64>| {
-            let text = self.decode(&bytes[..bytes.len().min(MAX_LINE_BYTES * 4)]);
-            if matches(&text) {
+            if out.last() != Some(&line) && matches(&self.decode(bytes)) {
                 out.push(line);
             }
         };
+        // A long line is looked at in windows of this size that overlap by
+        // OVERLAP bytes (so a match across two windows is still seen), never
+        // held whole.
+        const WINDOW: usize = MAX_LINE_BYTES * 4;
+        const OVERLAP: usize = 4 * 1024;
         while offset < end {
             if cancel.load(Ordering::Relaxed) || out.len() >= limit {
                 return Ok(out);
@@ -668,8 +776,14 @@ impl BigFile {
                 }
                 i += unit;
             }
-            if seg_start < n && current.len() < MAX_LINE_BYTES * 4 {
+            if seg_start < n {
                 current.extend_from_slice(&buf[seg_start..n]);
+                if current.len() >= WINDOW {
+                    check(&current, line, &mut out);
+                    let keep = current.len() - OVERLAP.min(current.len());
+                    let keep = keep - keep % unit;
+                    current.drain(..keep);
+                }
             }
             offset += n as u64;
             progress(offset);
@@ -754,6 +868,46 @@ mod tests {
         assert_eq!(lines[0].chars().count(), MAX_LINE_BYTES + 1);
         assert!(lines[0].ends_with('…'));
         assert_eq!(lines[1], "short");
+    }
+
+    #[test]
+    fn the_last_wanted_line_is_cut_without_reading_it_all() {
+        // A single 3 MB line: the row is cut at MAX_LINE_BYTES either way,
+        // and asking for it alone gives the same text as with the next line.
+        let mut f = tempfile::NamedTempFile::new().unwrap();
+        let long = "y".repeat(3 << 20);
+        write!(f, "{long}\nnext\n").unwrap();
+        let b = indexed(f.path());
+        let one = b.read_lines(0, 1).unwrap();
+        let two = b.read_lines(0, 2).unwrap();
+        assert_eq!(one[0], two[0]);
+        assert_eq!(two[1], "next");
+    }
+
+    #[test]
+    fn search_sees_far_into_long_lines() {
+        let mut f = tempfile::NamedTempFile::new().unwrap();
+        let pad = "z".repeat(MAX_LINE_BYTES * 20);
+        write!(f, "short\n{pad}NEEDLE{pad}\nlast NEEDLE\n").unwrap();
+        let b = indexed(f.path());
+        let hits = b.search(&|l| l.contains("NEEDLE"), 10, &AtomicBool::new(false), &|_| {}).unwrap();
+        assert_eq!(hits, [1, 2]);
+    }
+
+    #[test]
+    fn a_match_deep_in_a_long_line_gets_a_window() {
+        let mut f = tempfile::NamedTempFile::new().unwrap();
+        let pad = "x,".repeat(2 << 20);
+        write!(f, "first FOUND-ME early\n{pad}\"end\":\"FOUND-ME\"}}\nlast\n").unwrap();
+        let b = indexed(f.path());
+        let re = regex::bytes::Regex::new("FOUND-ME").unwrap();
+        let stop = AtomicBool::new(false);
+        // Short line: nothing to add.
+        assert_eq!(b.match_window(0, &re, 40, 40, &stop).unwrap(), None);
+        // Long line: the text around the match, cut on both sides.
+        let w = b.match_window(1, &re, 40, 40, &stop).unwrap().unwrap();
+        assert!(w.starts_with('…') && w.contains("\"end\":\"FOUND-ME\"}"), "{w}");
+        assert_eq!(b.match_window(2, &re, 40, 40, &stop).unwrap(), None);
     }
 
     #[test]
