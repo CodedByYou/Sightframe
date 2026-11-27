@@ -1507,6 +1507,14 @@ impl Workspace {
                 crate::actions::keys("Keys and effective settings (⌘⇧O)"),
             ));
         }
+        if crate::md_preview::is_markdown(doc.path.as_deref()) {
+            bar = bar.left(panel_button(
+                "sb-preview",
+                Panel::Preview,
+                div().child("Preview").into_any_element(),
+                crate::actions::keys("The file rendered, with its diagrams (⌘⇧V)"),
+            ));
+        }
         if matches!(doc.kind, FileKind::Json | FileKind::Xml) {
             bar = bar.left(panel_button(
                 "sb-tree",

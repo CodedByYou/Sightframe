@@ -33,6 +33,9 @@ jobs:
     runs-on: windows-latest
     timeout-minutes: 60
     steps:
+      # The files exactly as committed: the runner's git turns LF into CRLF,
+      # and the tests read samples byte for byte (line endings are a feature).
+      - run: git config --global core.autocrlf false
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
         with:

@@ -24,6 +24,9 @@ mod iis_ui;
 mod json_highlight;
 mod json_snippets;
 mod launcher;
+mod capture;
+mod md_preview;
+mod mermaid;
 mod logview;
 mod nlog_ui;
 mod opts;
@@ -127,6 +130,11 @@ pub fn custom_titlebar() -> bool {
 }
 
 fn main() {
+    // The Markdown preview's diagram worker: no window, no GUI (see `mermaid`).
+    if std::env::args_os().nth(1).is_some_and(|a| a == mermaid::WORKER_ARG) {
+        mermaid::run_worker();
+        return;
+    }
     STARTED.get_or_init(std::time::Instant::now);
     log_panics();
     let files: Vec<PathBuf> = std::env::args_os().skip(1).map(PathBuf::from).collect();

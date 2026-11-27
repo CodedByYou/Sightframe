@@ -121,6 +121,13 @@ pub struct Workspace {
     pub(crate) hover_conn: Option<String>,
     /// The Tree panel's open containers and scroll (`tree_ui`).
     pub(crate) tree: crate::tree_ui::TreeState,
+    /// The Markdown preview takes the whole editor area (`md_preview`).
+    pub(crate) preview_full: bool,
+    /// Where the open tab's view (editor and panel) was last drawn, in
+    /// window points: what Copy View as Image copies.
+    view_bounds: std::rc::Rc<std::cell::Cell<Bounds<Pixels>>>,
+    /// Set while Copy View as Image draws the view: panels hide secrets.
+    capture_mask: bool,
     /// The menus drawn in our own title bar (`crate::custom_titlebar`).
     pub(crate) menu_bar: Option<Entity<gpui_kit::component::menu::AppMenuBar>>,
     issue_cursor: usize,
@@ -334,6 +341,9 @@ impl Workspace {
             hover_issue: None,
             hover_conn: None,
             tree: Default::default(),
+            preview_full: false,
+            view_bounds: Default::default(),
+            capture_mask: false,
             services_error: None,
             services_available: crate::services_ui::services_available(),
             menu_bar: crate::custom_titlebar()
@@ -2032,6 +2042,10 @@ impl Workspace {
     // ----- panels and preferences -----------------------------------------------------------
 
     pub(crate) fn set_panel(&mut self, panel: Option<Panel>, cx: &mut Context<Self>) {
+        // Closing the preview stops the diagram worker and drops its images.
+        if self.settings.panel == Some(Panel::Preview) && panel != Some(Panel::Preview) {
+            crate::mermaid::release();
+        }
         if self.settings.panel == Some(Panel::Tree) && panel != Some(Panel::Tree) {
             self.tree.release();
             // The outlines were kept for the tree only: drop them too.
@@ -2150,6 +2164,128 @@ impl Workspace {
         self.settings.sidebar = !self.settings.sidebar;
         self.settings.save();
         cx.notify();
+    }
+
+    /// Copy View as Image: the open tab's view (editor and panel, without
+    /// the tabs, sidebar or status bar) to the clipboard as a picture.
+    /// Panels hide their secrets for it and the editor's secret values are
+    /// blanked out of the picture; the Markdown preview cannot be, so with a
+    /// secret in the file it asks first.
+    pub(crate) fn copy_view_image(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let secret = self.settings.panel == Some(Panel::Preview)
+            && self.active_doc().is_some_and(|d| !crate::capture::secret_ranges(&d.text(cx)).is_empty())
+            // Probe runs cannot answer a sheet.
+            && !(probe_mode() && std::env::var_os("NOTEPADPRO_PROBE_CAPTURE_ANYWAY").is_some());
+        if !secret {
+            self.capture_view(Duration::from_millis(450), window, cx);
+            return;
+        }
+        let answer = window.prompt(
+            PromptLevel::Warning,
+            "This file has a password or key in it.",
+            Some("The editor's secrets are blanked out of the picture, but the preview shows them as written."),
+            &["Copy Anyway", "Cancel"],
+            cx,
+        );
+        cx.spawn_in(window, async move |this, cx| {
+            if answer.await == Ok(0) {
+                let _ = this.update_in(cx, |this, window, cx| this.capture_view(Duration::from_millis(600), window, cx));
+            }
+        })
+        .detach();
+    }
+
+    /// After `wait` (menus, the command box and dialogs closing; panels
+    /// redrawn with their secrets hidden), the view's pixels.
+    fn capture_view(&mut self, wait: Duration, window: &mut Window, cx: &mut Context<Self>) {
+        // Panels hide secrets for the picture (never saved as the setting).
+        self.capture_mask = true;
+        cx.notify();
+        window.refresh();
+        cx.spawn_in(window, async move |this, cx| {
+            cx.background_executor().timer(wait).await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                let bounds = this.view_bounds.get();
+                let blank = this.secret_rects(window, cx);
+                let bar = {
+                    let (bg, fg) = (cx.theme().background.to_rgb(), cx.theme().muted_foreground.to_rgb());
+                    let mix = |a: f32, b: f32| ((a * 0.65 + b * 0.35) * 255.0).round() as u8;
+                    [mix(bg.r, fg.r), mix(bg.g, fg.g), mix(bg.b, fg.b)]
+                };
+                let scale = window.scale_factor();
+                let got = crate::capture::window(window).and_then(|shot| crate::capture::crop(&shot, bounds, scale)).map(|mut shot| {
+                    crate::capture::redact(&mut shot, bounds.origin, &blank, scale, bar);
+                    shot
+                });
+                this.capture_mask = false;
+                cx.notify();
+                match got.and_then(|shot| this.picture_to_clipboard(&shot, cx).map(|()| shot)) {
+                    Ok(shot) => {
+                        this.notify_info(format!("Copied the view as an image ({} × {}).", shot.width, shot.height), window, cx)
+                    }
+                    Err(e) => {
+                        println!("capture_error={e}");
+                        this.notify_info(format!("The view could not be copied: {e}."), window, cx);
+                    }
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// Where the editor shows a secret value now (window points, one per
+    /// screen row), clipped to the editor's visible area.
+    fn secret_rects(&self, window: &mut Window, cx: &mut Context<Self>) -> Vec<Bounds<Pixels>> {
+        let Some(doc) = self.active_doc() else { return Vec::new() };
+        if self.settings.panel == Some(Panel::Preview) && self.preview_full {
+            return Vec::new(); // the editor is hidden
+        }
+        let text = doc.text(cx);
+        let ranges = crate::capture::secret_ranges(&text);
+        if ranges.is_empty() {
+            return Vec::new();
+        }
+        doc.editor.update(cx, |s, cx| {
+            let view = s.input_bounds();
+            let mut rows: Vec<Bounds<Pixels>> = Vec::new();
+            for r in ranges {
+                // Character by character: a long value may wrap over rows.
+                for (i, ch) in text[r.clone()].char_indices() {
+                    let at = r.start + i;
+                    let Some(b) = s.range_bounds(at..at + ch.len_utf8(), window, cx) else { continue };
+                    match rows.last_mut() {
+                        Some(last) if last.origin.y == b.origin.y && b.origin.x >= last.origin.x => {
+                            last.size.width = (b.origin.x + b.size.width - last.origin.x).max(last.size.width);
+                        }
+                        _ => rows.push(b),
+                    }
+                }
+            }
+            rows.into_iter().filter_map(|b| {
+                let c = b.intersect(&view);
+                (c.size.width > px(0.) && c.size.height > px(0.)).then_some(c)
+            }).collect()
+        })
+    }
+
+    /// A picture to the clipboard; probe runs print its size (and with
+    /// `NOTEPADPRO_PROBE_CAPTURE_OUT` save it) instead.
+    pub(crate) fn picture_to_clipboard(&self, shot: &crate::capture::Shot, cx: &mut App) -> Result<(), String> {
+        if std::env::var_os("NOTEPADPRO_STARTUP_PROBE").is_none() {
+            return crate::capture::to_clipboard(shot, cx);
+        }
+        let png = crate::capture::png(shot)?;
+        println!("capture={}x{} png_bytes={} dib_bytes={}", shot.width, shot.height, png.len(), crate::capture::dib(shot).len());
+        if let Some(out) = std::env::var_os("NOTEPADPRO_PROBE_CAPTURE_OUT") {
+            let _ = std::fs::write(out, &png);
+        }
+        Ok(())
+    }
+
+    /// Whether panels hide secret values now: the setting, or a picture
+    /// being taken.
+    pub(crate) fn masking(&self) -> bool {
+        self.settings.mask_secrets || self.capture_mask
     }
 
     pub(crate) fn toggle_mask(&mut self, cx: &mut Context<Self>) {
@@ -2697,6 +2833,11 @@ impl Render for Workspace {
                         "history" => Panel::History,
                         "iis" => Panel::Iis,
                         "tree" => Panel::Tree,
+                        "preview" => {
+                            // NOTEPADPRO_PROBE_PREVIEW_FULL: the preview alone.
+                            self.preview_full = std::env::var_os("NOTEPADPRO_PROBE_PREVIEW_FULL").is_some();
+                            Panel::Preview
+                        }
                         _ => Panel::Health,
                     };
                     self.set_panel(Some(panel), cx);
@@ -3234,6 +3375,8 @@ impl Render for Workspace {
             )
             .on_action(cx.listener(|this, _: &ShowKeys, _, cx| this.toggle_panel(Panel::Keys, cx)))
             .on_action(cx.listener(|this, _: &ShowTree, _, cx| this.toggle_panel(Panel::Tree, cx)))
+            .on_action(cx.listener(|this, _: &ShowPreview, _, cx| this.toggle_panel(Panel::Preview, cx)))
+            .on_action(cx.listener(|this, _: &CopyViewAsImage, window, cx| this.copy_view_image(window, cx)))
             .on_action(
                 cx.listener(|this, _: &ShowHistory, _, cx| this.toggle_panel(Panel::History, cx)),
             )
@@ -3384,15 +3527,22 @@ impl Render for Workspace {
                             .children(self.render_conflict_banner(cx))
                             .child(
                                 h_flex()
+                                    .relative()
                                     .flex_1()
                                     .min_h_0()
                                     .w_full()
+                                    .child({
+                                        let at = self.view_bounds.clone();
+                                        canvas(move |b, _, _| at.set(b), |_, _, _, _| {}).absolute().size_full()
+                                    })
                                     .child(
                                         div()
                                             .relative()
                                             .flex_1()
                                             .min_w_0()
                                             .h_full()
+                                            // Preview only: the editor stays, hidden.
+                                            .when(show_panel == Some(Panel::Preview) && self.preview_full, |el| el.hidden())
                                             .child(self.render_main(window, cx))
                                             .children(self.render_find_bar(cx))
                                             .children(self.render_welcome(cx))

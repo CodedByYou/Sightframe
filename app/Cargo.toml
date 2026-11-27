@@ -37,12 +37,19 @@ lsp-types = { version = "0.97.0", features = ["proposed"] }
 # Global allocator: hands freed pages back to the OS (closed tabs), on macOS and Windows.
 mimalloc = { version = "0.1.52", default-features = false }
 libmimalloc-sys = { version = "0.1", default-features = false, features = ["extended"] }
+rquickjs = "0.14"
+resvg = "0.46"
+markdown = "1.0.0"
 
 # Benchmark windows: click-through (app/src/main.rs `click_through`).
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2 = "0.6"
 raw-window-handle = "0.6"
 
+# Copy View as Image (app/src/capture.rs).
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Graphics_Gdi", "Win32_Storage_Xps", "Win32_System_DataExchange", "Win32_System_Memory", "Win32_UI_WindowsAndMessaging"] }
+raw-window-handle = "0.6"
 
 [dev-dependencies]
 tempfile = { workspace = true }

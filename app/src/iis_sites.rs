@@ -62,7 +62,6 @@ fn tag_chip(text: String, cx: &App) -> Div {
 pub(crate) fn site_list(ws: &Workspace, v: &IisView, server: &Server, filter: &str, cx: &mut Context<Workspace>) -> AnyElement {
     let theme = cx.theme().clone();
     let mut list = v_flex().gap_px().p_2();
-    let mut shown = 0;
     // Grouped (a menu above the list): each group folds; a site with
     // several tags is under each of them.
     let mode = ws.settings.iis_group.clone();
@@ -119,7 +118,6 @@ pub(crate) fn site_list(ws: &Workspace, v: &IisView, server: &Server, filter: &s
         }
     for (i, site) in sites {
         let note = ws.settings.iis_sites.get(&site.name);
-        shown += 1;
         let selected = v.selected_site.as_deref() == Some(site.name.as_str());
         let title = note.map(|n| n.label.clone()).filter(|l| !l.is_empty()).unwrap_or_else(|| site.name.clone());
         let hosts = site.hosts().join(" · ").replace('*', "any host");
@@ -195,7 +193,8 @@ pub(crate) fn site_list(ws: &Workspace, v: &IisView, server: &Server, filter: &s
         );
     }
     }
-    if shown == 0 {
+    // Only when the filter matched nothing: folded groups are not a miss.
+    if visible.is_empty() {
         list = list.child(div().px_2().py_1().text_sm().text_color(theme.muted_foreground).child("No match"));
     }
     list.into_any_element()

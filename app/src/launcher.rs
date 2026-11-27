@@ -166,6 +166,7 @@ fn groups(ws: &Workspace, cx: &App) -> Vec<(&'static str, Vec<Entry>)> {
             act("Compare with Open Tab…", IconName::Copy, &["diff", "compare", "tab"], CompareWithTab),
             act("Take Snapshot…", IconName::Calendar, &["history", "checkpoint", "snapshot"], TakeSnapshot),
             act("Copy Path", IconName::Copy, &["path", "file name"], CopyPath),
+            act("Copy View as Image", IconName::Copy, &["screenshot", "image", "picture", "clipboard", "capture", "snapshot"], CopyViewAsImage),
             act("Reveal in Folder", IconName::FolderOpen, &["finder", "explorer", "folder"], RevealInFolder),
         ];
         if structured {
@@ -211,6 +212,7 @@ fn groups(ws: &Workspace, cx: &App) -> Vec<(&'static str, Vec<Entry>)> {
             act("Health Panel", IconName::CircleCheck, &["problems", "errors", "warnings"], ShowHealth),
             act("Keys Panel", IconName::Menu, &["keys", "settings", "values"], ShowKeys),
             act("Tree Panel (JSON and XML)", IconName::ChevronDown, &["tree", "outline", "structure", "object", "json", "xml"], ShowTree),
+            act("Markdown Preview", IconName::Eye, &["markdown", "preview", "md", "mermaid", "diagram", "readme"], ShowPreview),
             act("History Panel", IconName::Calendar, &["snapshots", "versions"], ShowHistory),
             act("Changes (tracked folder)", IconName::RefreshCw, &["changes", "deploy", "tracked"], ShowChanges),
             act("Saved Connections…", IconName::Settings, &["library", "connection"], SavedConnections),
@@ -231,6 +233,10 @@ fn groups(ws: &Workspace, cx: &App) -> Vec<(&'static str, Vec<Entry>)> {
             act("Close Tab", IconName::Close, &["close"], CloseTab),
         ],
     ));
+    // IIS, services and log tabs: the picture is under Files.
+    if doc.is_none() {
+        out.last_mut().expect("Files").1.push(act("Copy View as Image", IconName::Copy, &["screenshot", "image", "picture", "clipboard", "capture", "snapshot"], CopyViewAsImage));
+    }
     out.push((
         "Settings",
         vec![

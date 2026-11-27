@@ -29,6 +29,8 @@ pub enum Panel {
     Changes,
     /// The file's keys or elements as a tree (`tree_ui`).
     Tree,
+    /// The Markdown file rendered, with its diagrams (`md_preview`).
+    Preview,
 }
 
 impl Panel {
@@ -40,6 +42,7 @@ impl Panel {
             Panel::Iis => "IIS check",
             Panel::Changes => "Changes",
             Panel::Tree => "Tree",
+            Panel::Preview => "Preview",
         }
     }
 }
@@ -67,6 +70,20 @@ pub fn render_panel(
                 .font_weight(FontWeight::SEMIBOLD)
                 .child(panel.title()),
         )
+        .when(panel == Panel::Preview, |el| {
+            let full = ws.preview_full;
+            el.child(
+                Button::new("p-full")
+                    .label(if full { "Side by side" } else { "Preview only" })
+                    .ghost()
+                    .xsmall()
+                    .tooltip(if full { "Show the editor again" } else { "The preview alone, full width" })
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.preview_full = !this.preview_full;
+                        cx.notify();
+                    })),
+            )
+        })
         .child(
             Button::new("p-close")
                 .icon(IconName::Close)
@@ -83,11 +100,14 @@ pub fn render_panel(
         Panel::Iis => render_iis(ws, cx),
         Panel::Changes => crate::track_ui::render_changes_panel(ws, cx),
         Panel::Tree => crate::tree_ui::render(ws, cx),
+        Panel::Preview => crate::md_preview::render(ws, window, cx),
     };
 
+    let full = panel == Panel::Preview && ws.preview_full;
     v_flex()
         .relative()
-        .w(px(ws.settings.panel_width))
+        .when(full, |el| el.flex_1().min_w_0())
+        .when(!full, |el| el.w(px(ws.settings.panel_width)))
         .h_full()
         .flex_shrink_0()
         .border_l_1()
@@ -381,7 +401,7 @@ fn render_keys(ws: &Workspace, _window: &mut Window, cx: &mut Context<Workspace>
         return empty("Reading keys…", cx).into_any_element();
     }
     let filter = ws.keys_filter.read(cx).value().to_lowercase();
-    let mask = ws.settings.mask_secrets;
+    let mask = ws.masking();
     let is_json = doc.kind == FileKind::Json;
     let active_path = doc.path.clone();
     let effective = ws.keys_effective && ws.layers.is_some();
@@ -1102,7 +1122,7 @@ pub fn render_compare(
 ) -> impl IntoElement {
     let theme = cx.theme().clone();
     let id = c.id;
-    let mask = ws.settings.mask_secrets;
+    let mask = ws.masking();
 
     let side_header = |label: &'static str, side: &crate::compare::Side, color: Hsla| {
         h_flex()

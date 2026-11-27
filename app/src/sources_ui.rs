@@ -294,7 +294,7 @@ pub(crate) fn render(ws: &Workspace, cx: &mut Context<Workspace>) -> AnyElement 
     let Some(view) = &ws.sources_view else {
         return div().into_any_element();
     };
-    let mask = ws.settings.mask_secrets;
+    let mask = ws.masking();
     let s = &view.sources;
     let (env, from_web) = s.running_environment();
     let env_line = if from_web {
