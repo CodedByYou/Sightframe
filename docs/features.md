@@ -125,9 +125,10 @@ disk speed. `HUGE=1 scripts/bench.sh` adds the 1.5 GB case. There is no Windows 
   still keeps ~100–140 bytes of layout per line (~170 MB for 1.5 M lines).
   Big XML/YAML files (8 MB and up) open without colouring (the language menu
   turns it on). Untitled tabs use the library's colouring.
-- Documents over 1 MB are not exposed to screen readers as one value (a
-  patched gpui-base, see `vendor/gpui-base/PATCHES.md`; exposing them made
-  memory explode while any accessibility client was connected).
+- In documents over 1 MB a screen reader gets the text around the caret
+  (about 4 KB), not the whole document, so memory stays flat while an
+  accessibility client is connected (gpui-kit 0.12; see
+  `vendor/gpui-base/PATCHES.md`).
 - Switching a JSON file's tab to another language recreates its editor (the
   lazy JSON colouring cannot be swapped back in place), so that tab's undo
   history starts afresh.
