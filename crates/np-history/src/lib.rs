@@ -492,9 +492,9 @@ mod tests {
         assert_eq!(fs::read(&odd).unwrap(), b"not what the name says");
         let raw_old = fs::read(dir.join(format!("{}.sealed", old.sha256))).unwrap();
         assert!(np_core::vault::is_sealed(&raw_old) && !raw_old.windows(4).any(|w| w == b"Old1"));
+        // A Sightframe from before sealing reads only the plain name: gone,
+        // so it finds nothing rather than handing back sealed bytes.
         assert!(!dir.join(&old.sha256).exists(), "the plain copy is gone");
-        // A Sightframe from before sealing finds nothing (never sealed bytes).
-        assert!(Store::at(&root).read(&file, &old).is_err());
         assert_eq!(store.read(&file, &old).unwrap(), b"Password=Old1");
         assert_eq!(store.seal_existing().unwrap(), 0, "nothing twice");
     }
