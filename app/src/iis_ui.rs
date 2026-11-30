@@ -267,7 +267,7 @@ pub(crate) fn dot(color: Hsla, size: f32) -> Div {
 }
 
 impl Workspace {
-    fn iis_ix(&self) -> Option<usize> {
+    pub(crate) fn iis_ix(&self) -> Option<usize> {
         self.tabs.iter().position(|t| matches!(t, TabItem::Iis(_)))
     }
 
@@ -453,12 +453,27 @@ impl Workspace {
                     })
                 })
                 .await;
+            let mut gone: Vec<String> = Vec::new();
             let _ = this.update(cx, |this, cx| {
+                let mut wanted = this.session.iis_wanted.take();
                 let Some(v) = this.iis_view_mut() else { return };
                 v.loading = false;
                 match result {
                     Ok((server, files, unfinished)) => {
                         v.unfinished = unfinished;
+                        // Reopened from the session: what was selected then.
+                        if let Some((pool, site)) = wanted.take() {
+                            for (what, name, found) in [
+                                ("Pool", &pool, pool.as_ref().is_some_and(|p| server.pool(p).is_some())),
+                                ("Site", &site, site.as_ref().is_some_and(|s| server.site(s).is_some())),
+                            ] {
+                                if let (Some(n), false) = (name, found) {
+                                    gone.push(format!("{what} {n} is no longer in IIS."));
+                                }
+                            }
+                            v.selected = pool.or(v.selected.take());
+                            v.selected_site = site.or(v.selected_site.take());
+                        }
                         // Keep the selection; else the first pool.
                         if v.selected.as_ref().is_none_or(|s| server.pool(s).is_none()) {
                             v.selected = server.pools.first().map(|p| p.name.clone());
@@ -487,6 +502,15 @@ impl Workspace {
                 }
                 cx.notify();
             });
+            // A pool or site that was open before is gone: say so (no crash,
+            // the first one is shown instead).
+            if !gone.is_empty()
+                && let Some(handle) = cx.update(|cx| cx.try_global::<crate::MainWindow>().map(|m| m.handle))
+            {
+                let _ = handle.update(cx, |_, window, cx| {
+                    let _ = this.update(cx, |this, cx| this.notify_info(gone.join(" "), window, cx));
+                });
+            }
         })
         .detach();
     }

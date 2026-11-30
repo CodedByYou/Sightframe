@@ -14,7 +14,6 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::fs;
-use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -33,7 +32,14 @@ pub enum TrackError {
     NoCheckpoint(u64),
     #[error("{0} is not tracked")]
     NotTracked(String),
+    #[error("{0}")]
+    Save(#[from] np_core::FileError),
+    #[error("{0}")]
+    Stored(#[from] np_core::vault::StoredError),
 }
+
+/// How long a change waits for another window's change to the same folder.
+const LOCK_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
 
 pub type Result<T> = std::result::Result<T, TrackError>;
 
@@ -316,6 +322,8 @@ pub struct Tracker {
     /// Files the last checkpoint could not read (locked mid-deployment);
     /// their previous version was carried forward.
     skipped: Vec<String>,
+    /// Seals stored versions (see `np_core::vault`).
+    vault: std::sync::Arc<np_core::vault::Vault>,
 }
 
 /// Count trackable files under `root`, stopping at `limit`. Cheap: no
@@ -361,8 +369,14 @@ impl Tracker {
         store.join(&sha256(key.as_bytes())[..16])
     }
 
-    /// Open the tracker for `root` if the folder is tracked.
+    /// Open the tracker for `root` if the folder is tracked, keeping
+    /// versions as they are (tests).
     pub fn open(store: &Path, root: &Path) -> Result<Option<Self>> {
+        Self::open_with(store, root, std::sync::Arc::new(np_core::vault::Vault::plain()))
+    }
+
+    /// Open the tracker for `root`, sealing new versions with `vault`.
+    pub fn open_with(store: &Path, root: &Path, vault: std::sync::Arc<np_core::vault::Vault>) -> Result<Option<Self>> {
         let dir = Self::dir_for(store, root);
         match fs::read(dir.join("manifest.json")) {
             Ok(bytes) => Ok(Some(Self {
@@ -371,18 +385,31 @@ impl Tracker {
                 manifest: serde_json::from_slice(&bytes)?,
                 cache: ScanCache::new(),
                 skipped: Vec::new(),
+                vault,
             })),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
             Err(e) => Err(e.into()),
         }
     }
 
-    /// Start tracking `root` with an initial checkpoint of its files.
+    /// Start tracking `root` with an initial checkpoint of its files,
+    /// keeping versions as they are (tests).
     pub fn init(store: &Path, root: &Path, rules: Rules, description: &str) -> Result<Self> {
+        Self::init_with(store, root, rules, description, std::sync::Arc::new(np_core::vault::Vault::plain()))
+    }
+
+    /// Start tracking `root`, sealing versions with `vault`.
+    pub fn init_with(
+        store: &Path,
+        root: &Path,
+        rules: Rules,
+        description: &str,
+        vault: std::sync::Arc<np_core::vault::Vault>,
+    ) -> Result<Self> {
         if !root.is_dir() {
             return Err(TrackError::NotAFolder(root.to_path_buf()));
         }
-        if let Some(existing) = Self::open(store, root)? {
+        if let Some(existing) = Self::open_with(store, root, vault.clone())? {
             return Ok(existing);
         }
         let dir = Self::dir_for(store, root);
@@ -398,6 +425,7 @@ impl Tracker {
             },
             cache: ScanCache::new(),
             skipped: Vec::new(),
+            vault,
         };
         t.checkpoint(description, false)?;
         Ok(t)
@@ -431,9 +459,11 @@ impl Tracker {
     }
 
     pub fn set_rules(&mut self, rules: Rules) -> Result<()> {
-        self.manifest.rules = rules;
-        self.cache.clear();
-        self.save()
+        self.with_lock(|t| {
+            t.manifest.rules = rules;
+            t.cache.clear();
+            t.save()
+        })
     }
 
     /// Whether `path` (absolute) is inside this folder and matches the rules.
@@ -535,14 +565,18 @@ impl Tracker {
 
     /// Record the current content of every tracked file.
     pub fn checkpoint(&mut self, description: &str, automatic: bool) -> Result<Checkpoint> {
+        self.with_lock(|t| t.checkpoint_locked(description, automatic))
+    }
+
+    fn checkpoint_locked(&mut self, description: &str, automatic: bool) -> Result<Checkpoint> {
         let (current, cache) = scan(&self.root, &self.manifest.rules, &self.cache);
         self.cache = cache;
         let mut files = BTreeMap::new();
         self.skipped.clear();
         let previous = self.latest().map(|c| c.files.clone()).unwrap_or_default();
+        let blob_dir = self.dir.join("blobs");
         for (rel, sha) in current {
-            let blob = self.dir.join("blobs").join(&sha);
-            if blob.exists() {
+            if (np_core::vault::Blobs { dir: &blob_dir, vault: &self.vault }).exists(&sha) {
                 files.insert(rel, sha);
                 continue;
             }
@@ -558,7 +592,7 @@ impl Tracker {
                 continue;
             };
             let sha = sha256(&bytes);
-            write_atomic(&self.dir.join("blobs").join(&sha), &bytes)?;
+            self.blobs_write(&sha, &bytes)?;
             files.insert(rel, sha);
         }
         let cp = Checkpoint {
@@ -576,7 +610,21 @@ impl Tracker {
 
     /// Stored bytes of a file version.
     pub fn read_blob(&self, sha: &str) -> Result<Vec<u8>> {
-        Ok(fs::read(self.dir.join("blobs").join(sha))?)
+        let dir = self.dir.join("blobs");
+        Ok(np_core::vault::Blobs { dir: &dir, vault: &self.vault }.read(sha)?)
+    }
+
+    fn blobs_write(&self, sha: &str, bytes: &[u8]) -> Result<()> {
+        let dir = self.dir.join("blobs");
+        Ok(np_core::vault::Blobs { dir: &dir, vault: &self.vault }.write(sha, bytes)?)
+    }
+
+    /// Seal versions stored before sealing, each checked against its name
+    /// (the hash of its content) before and after. Returns how many.
+    pub fn seal_existing(&mut self) -> Result<usize> {
+        // No lock: each version is written whole under its own name.
+        let dir = self.dir.join("blobs");
+        Ok(np_core::vault::Blobs { dir: &dir, vault: &self.vault }.seal_plain(|name, bytes| sha256(bytes) == name)?)
     }
 
     /// The bytes of `rel` as of checkpoint `id`, if it existed then.
@@ -650,6 +698,10 @@ impl Tracker {
     /// Files added after the checkpoint are never deleted. Returns how many
     /// files were written.
     pub fn restore(&mut self, id: u64, paths: Option<&[String]>) -> Result<usize> {
+        self.with_lock(|t| t.restore_locked(id, paths))
+    }
+
+    fn restore_locked(&mut self, id: u64, paths: Option<&[String]>) -> Result<usize> {
         let plan = self.restore_plan(id, paths)?;
         let to_write: Vec<String> = plan
             .iter()
@@ -663,13 +715,13 @@ impl Tracker {
             .checkpoint_by_id(id)
             .map(|c| c.description.clone())
             .unwrap_or_default();
-        self.checkpoint(&format!("Before restoring “{desc}”"), true)?;
+        self.checkpoint_locked(&format!("Before restoring “{desc}”"), true)?;
         // The safety checkpoint follows the rules; make sure it also holds
         // every file about to be overwritten, tracked by the rules or not.
         for rel in &to_write {
             if let Ok(bytes) = fs::read(self.root.join(rel)) {
                 let sha = sha256(&bytes);
-                write_atomic(&self.dir.join("blobs").join(&sha), &bytes)?;
+                self.blobs_write(&sha, &bytes)?;
                 if let Some(safety) = self.manifest.checkpoints.last_mut() {
                     safety.files.insert(rel.clone(), sha);
                 }
@@ -683,7 +735,8 @@ impl Tracker {
             if let Some(parent) = target.parent() {
                 fs::create_dir_all(parent)?;
             }
-            write_atomic(&target, &bytes)?;
+            // As a save: the file keeps its permissions (ACL) and dates.
+            np_core::save_bytes(&target, &bytes)?;
         }
         self.cache.clear();
         Ok(to_write.len())
@@ -724,11 +777,21 @@ impl Tracker {
 
     fn save(&self) -> Result<()> {
         fs::create_dir_all(&self.dir)?;
-        write_atomic(
-            &self.dir.join("manifest.json"),
-            &serde_json::to_vec_pretty(&self.manifest)?,
-        )?;
+        np_core::write_private(&self.dir.join("manifest.json"), &serde_json::to_vec_pretty(&self.manifest)?)?;
         Ok(())
+    }
+
+    /// Run `change` holding this folder's lock, on the checkpoints as they
+    /// are on disk now (another window may have added some since this one
+    /// read them), so no window's checkpoint is lost.
+    fn with_lock<T>(&mut self, change: impl FnOnce(&mut Self) -> Result<T>) -> Result<T> {
+        let _lock = np_core::FolderLock::acquire(&self.dir, LOCK_WAIT)?;
+        if let Ok(bytes) = fs::read(self.dir.join("manifest.json"))
+            && let Ok(m) = serde_json::from_slice::<Manifest>(&bytes)
+        {
+            self.manifest = m;
+        }
+        change(self)
     }
 }
 
@@ -790,26 +853,6 @@ fn now_ms() -> i64 {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis() as i64)
         .unwrap_or(0)
-}
-
-fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    let tmp = path.with_file_name(format!(
-        ".{}.np-{}.tmp",
-        path.file_name()
-            .map(|n| n.to_string_lossy())
-            .unwrap_or_default(),
-        std::process::id()
-    ));
-    let mut f = fs::File::create(&tmp)?;
-    f.write_all(bytes)?;
-    f.sync_all()?;
-    drop(f);
-    if let Ok(meta) = fs::metadata(path) {
-        let _ = fs::set_permissions(&tmp, meta.permissions());
-    }
-    fs::rename(&tmp, path).inspect_err(|_| {
-        let _ = fs::remove_file(&tmp);
-    })
 }
 
 #[cfg(test)]
@@ -1053,5 +1096,55 @@ mod tests {
         );
         let reopened = Tracker::open(&f.store, &f.site).unwrap().unwrap();
         assert!(reopened.rules().extensions.contains(&"log".to_string()));
+    }
+
+    #[test]
+    fn two_windows_never_lose_each_others_checkpoints() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (store, site) = (tmp.path().join("ws"), tmp.path().join("site"));
+        fs::create_dir_all(&site).unwrap();
+        fs::write(site.join("appsettings.json"), "{}").unwrap();
+        Tracker::init(&store, &site, Rules::default(), "start").unwrap();
+        // Two windows, each with the folder open from before the other's checkpoints.
+        let mut a = Tracker::open(&store, &site).unwrap().unwrap();
+        let mut b = Tracker::open(&store, &site).unwrap().unwrap();
+        for i in 0..3 {
+            fs::write(site.join("appsettings.json"), format!("{{\"a\":{i}}}")).unwrap();
+            a.checkpoint(&format!("a{i}"), false).unwrap();
+            fs::write(site.join("appsettings.json"), format!("{{\"b\":{i}}}")).unwrap();
+            b.checkpoint(&format!("b{i}"), false).unwrap();
+        }
+        let t = Tracker::open(&store, &site).unwrap().unwrap();
+        let names: Vec<_> = t.checkpoints().iter().map(|c| c.description.clone()).collect();
+        assert_eq!(names, ["b2", "a2", "b1", "a1", "b0", "a0", "start"], "newest first, none lost");
+        let mut ids: Vec<u64> = t.checkpoints().iter().map(|c| c.id).collect();
+        ids.dedup();
+        assert_eq!(ids.len(), 7, "ids stay unique");
+    }
+
+    #[test]
+    fn checkpoints_are_sealed_and_restore_keeps_working() {
+        #[cfg(windows)]
+        let vault = std::sync::Arc::new(np_core::vault::Vault::Dpapi);
+        #[cfg(not(windows))]
+        let vault = std::sync::Arc::new(np_core::vault::Vault::Testing(0x3c));
+        let tmp = tempfile::tempdir().unwrap();
+        let (store, site) = (tmp.path().join("ws"), tmp.path().join("site"));
+        fs::create_dir_all(&site).unwrap();
+        fs::write(site.join("appsettings.json"), r#"{"Password":"Hunter2"}"#).unwrap();
+        // Tracked before sealing: plain versions, sealed in place later.
+        Tracker::init(&store, &site, Rules::default(), "start").unwrap();
+        let mut t = Tracker::open_with(&store, &site, vault).unwrap().unwrap();
+        assert_eq!(t.seal_existing().unwrap(), 1);
+        for e in fs::read_dir(t.dir.join("blobs")).unwrap().flatten() {
+            assert!(e.file_name().to_string_lossy().ends_with(".sealed"), "only sealed copies");
+            let raw = fs::read(e.path()).unwrap();
+            assert!(!raw.windows(7).any(|w| w == b"Hunter2"), "no secret on disk");
+        }
+        let first = t.checkpoints().last().unwrap().id;
+        fs::write(site.join("appsettings.json"), r#"{"Password":"Changed"}"#).unwrap();
+        t.checkpoint("changed", false).unwrap();
+        assert_eq!(t.restore(first, None).unwrap(), 1);
+        assert_eq!(fs::read_to_string(site.join("appsettings.json")).unwrap(), r#"{"Password":"Hunter2"}"#);
     }
 }

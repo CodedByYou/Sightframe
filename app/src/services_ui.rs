@@ -99,7 +99,7 @@ pub(crate) fn services_available() -> bool {
 }
 
 impl Workspace {
-    fn services_ix(&self) -> Option<usize> {
+    pub(crate) fn services_ix(&self) -> Option<usize> {
         self.tabs.iter().position(|t| matches!(t, TabItem::Services(_)))
     }
 
@@ -253,12 +253,22 @@ impl Workspace {
         cx.notify();
         cx.spawn(async move |this, cx| {
             let result = cx.background_spawn(async move { np_services::read(&source) }).await;
+            let mut gone = None;
             let _ = this.update(cx, |this, cx| {
                 let mut first = None;
+                let wanted = this.session.services_wanted.take();
                 let Some(v) = this.services_view_mut() else { return };
                 v.loading = false;
                 match result {
                     Ok(list) => {
+                        // Reopened from the session: the service selected then.
+                        if let Some(w) = wanted {
+                            if list.iter().any(|x| x.name == w) {
+                                first = Some(w);
+                            } else {
+                                gone = Some(format!("Service {w} is no longer installed."));
+                            }
+                        }
                         // The first read picks one; later a service that is
                         // gone (removed) leaves nothing selected, never another.
                         if v.services.is_empty() && v.selected.is_none() {
@@ -277,6 +287,13 @@ impl Workspace {
                 }
                 cx.notify();
             });
+            if let Some(msg) = gone
+                && let Some(handle) = cx.update(|cx| cx.try_global::<crate::MainWindow>().map(|m| m.handle))
+            {
+                let _ = handle.update(cx, |_, window, cx| {
+                    let _ = this.update(cx, |this, cx| this.notify_info(msg, window, cx));
+                });
+            }
         })
         .detach();
     }

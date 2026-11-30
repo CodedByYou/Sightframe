@@ -128,6 +128,8 @@ pub struct Workspace {
     view_bounds: std::rc::Rc<std::cell::Cell<Bounds<Pixels>>>,
     /// Set while Copy View as Image draws the view: panels hide secrets.
     capture_mask: bool,
+    /// Hot exit: the open tabs and their unsaved text, kept on disk.
+    pub(crate) session: crate::session::State,
     /// The menus drawn in our own title bar (`crate::custom_titlebar`).
     pub(crate) menu_bar: Option<Entity<gpui_kit::component::menu::AppMenuBar>>,
     issue_cursor: usize,
@@ -250,6 +252,7 @@ impl Workspace {
                     if std::mem::take(&mut this.settings_dirty) {
                         this.settings.save();
                     }
+                    this.session_tick(cx);
                 });
                 let Ok(list) = this.update(cx, |this, _| this.watch_list()) else {
                     break;
@@ -344,6 +347,7 @@ impl Workspace {
             preview_full: false,
             view_bounds: Default::default(),
             capture_mask: false,
+            session: crate::session::State::new(),
             services_error: None,
             services_available: crate::services_ui::services_available(),
             menu_bar: crate::custom_titlebar()
@@ -401,7 +405,7 @@ impl Workspace {
         })
     }
 
-    fn doc_mut(&mut self, id: u64) -> Option<&mut Document> {
+    pub(crate) fn doc_mut(&mut self, id: u64) -> Option<&mut Document> {
         self.tabs.iter_mut().find_map(|t| match t {
             TabItem::Doc(d) if d.id == id => Some(d),
             _ => None,
@@ -573,7 +577,7 @@ impl Workspace {
         }
     }
 
-    fn add_doc(&mut self, mut doc: Document, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn add_doc(&mut self, mut doc: Document, window: &mut Window, cx: &mut Context<Self>) {
         let id = doc.id;
         doc._subscription = Some(cx.subscribe_in(
             &doc.editor,
@@ -687,6 +691,7 @@ impl Workspace {
     // ----- editing state ------------------------------------------------------------
 
     fn on_doc_changed(&mut self, id: u64, cx: &mut Context<Self>) {
+        self.session_touch(id);
         if let Some(doc) = self.doc_mut(id) {
             doc.recompute_dirty(cx);
             // Line numbers may have moved: our fold ranges are stale until
@@ -1125,6 +1130,12 @@ impl Workspace {
     }
 
     pub(crate) fn confirm_quit(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        // Hot exit: with every tab and its unsaved text on disk, quitting
+        // loses nothing, so it does not ask. Without the session (another
+        // window owns it, or it could not be written) it asks as before.
+        if self.session_flush(cx) {
+            return true;
+        }
         let dirty: Vec<u64> = self
             .tabs
             .iter()

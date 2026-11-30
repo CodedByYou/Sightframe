@@ -6,13 +6,27 @@
 //!
 //! Layout: `<root>/<sha256(path)[..16]>/index.json` plus
 //! `<root>/<sha256(path)[..16]>/blobs/<sha256(content)>`.
+//!
+//! Every change to a file's history holds that folder's lock from reading
+//! the index to writing it back, so two Sightframe windows (on Windows each
+//! opened file may start one) never lose each other's snapshots. Files are
+//! written whole and renamed into place; an index that cannot be read is
+//! set aside (kept) and a new one started, so one bad write never stops
+//! the history of that file.
+//!
+//! Stored versions are sealed by the store's vault (see `np_core::vault`):
+//! on Windows for the signed-in account, on macOS with a Keychain key.
+//! Versions stored before sealing still read, and [`Store::seal_existing`]
+//! seals them.
 
 use std::{
     fs,
-    io::Write,
     path::{Path, PathBuf},
-    time::{SystemTime, UNIX_EPOCH},
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
+
+/// How long a change waits for another window's change to the same history.
+const LOCK_WAIT: Duration = Duration::from_secs(2);
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -34,6 +48,8 @@ pub enum HistoryError {
     NoDataDir,
     #[error("snapshot {0} not found")]
     NotFound(u64),
+    #[error("{0}")]
+    Stored(#[from] np_core::vault::StoredError),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -78,9 +94,18 @@ struct Index {
     snapshots: Vec<Snapshot>,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct Store {
     root: PathBuf,
+    /// `None`: the user's vault, fetched on first use (not while the window
+    /// is being built: the Keychain may ask).
+    vault: Option<std::sync::Arc<np_core::vault::Vault>>,
+}
+
+impl std::fmt::Debug for Store {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Store").field("root", &self.root).finish()
+    }
 }
 
 impl Store {
@@ -89,11 +114,22 @@ impl Store {
     /// roam), or `NotePadPro-data\history` next to the executable in portable mode.
     pub fn open_default() -> Result<Self, HistoryError> {
         let base = np_core::app_dir(np_core::AppDir::Data).ok_or(HistoryError::NoDataDir)?;
-        Ok(Self::at(base.join("history")))
+        Ok(Self { root: base.join("history"), vault: None })
     }
 
+    /// A store at `root` that keeps versions as they are (tests).
     pub fn at(root: impl Into<PathBuf>) -> Self {
-        Self { root: root.into() }
+        Self { root: root.into(), vault: Some(std::sync::Arc::new(np_core::vault::Vault::plain())) }
+    }
+
+    /// The same store, sealing new versions with `vault`.
+    pub fn with_vault(mut self, vault: std::sync::Arc<np_core::vault::Vault>) -> Self {
+        self.vault = Some(vault);
+        self
+    }
+
+    pub fn vault(&self) -> std::sync::Arc<np_core::vault::Vault> {
+        self.vault.clone().unwrap_or_else(np_core::vault::user)
     }
 
     pub fn root(&self) -> &Path {
@@ -115,13 +151,25 @@ impl Store {
     }
 
     fn save_index(&self, dir: &Path, index: &Index) -> Result<(), HistoryError> {
-        let tmp = dir.join("index.json.tmp");
-        let mut f = fs::File::create(&tmp)?;
-        f.write_all(&serde_json::to_vec_pretty(index)?)?;
-        f.sync_all()?;
-        drop(f);
-        fs::rename(tmp, dir.join("index.json"))?;
+        np_core::write_private(&dir.join("index.json"), &serde_json::to_vec_pretty(index)?)?;
         Ok(())
+    }
+
+    /// The index to change (the lock is held): one that does not read is
+    /// moved aside, kept, and history goes on from an empty one.
+    fn load_index_for_change(&self, dir: &Path) -> Result<Index, HistoryError> {
+        match self.load_index(dir) {
+            Err(HistoryError::Corrupt(_)) => {
+                let aside = dir.join(format!("index.json.unreadable-{}", now_ms()));
+                fs::rename(dir.join("index.json"), aside)?;
+                Ok(Index::default())
+            }
+            other => other,
+        }
+    }
+
+    fn lock(dir: &Path) -> Result<np_core::FolderLock, HistoryError> {
+        Ok(np_core::FolderLock::acquire(dir, LOCK_WAIT)?)
     }
 
     /// Record `bytes` as a version of `path`. Returns `None` when they equal
@@ -138,7 +186,8 @@ impl Store {
         }
         let dir = self.dir_for(path);
         fs::create_dir_all(dir.join("blobs"))?;
-        let mut index = self.load_index(&dir)?;
+        let _lock = Self::lock(&dir)?;
+        let mut index = self.load_index_for_change(&dir)?;
         index.path = path.display().to_string();
 
         let sha = hex(&Sha256::digest(bytes));
@@ -147,11 +196,10 @@ impl Store {
             return Ok(None);
         }
 
-        let blob = dir.join("blobs").join(&sha);
-        if !blob.exists() {
-            let tmp = dir.join("blobs").join(format!("{sha}.tmp"));
-            fs::write(&tmp, bytes)?;
-            fs::rename(&tmp, &blob)?;
+        let (blobs, vault) = (dir.join("blobs"), self.vault());
+        let blobs = np_core::vault::Blobs { dir: &blobs, vault: &vault };
+        if !blobs.exists(&sha) {
+            blobs.write(&sha, bytes)?;
         }
 
         index.next_id = index
@@ -180,7 +228,7 @@ impl Store {
             };
             let removed = index.snapshots.remove(pos);
             if !index.snapshots.iter().any(|s| s.sha256 == removed.sha256) {
-                let _ = fs::remove_file(dir.join("blobs").join(&removed.sha256));
+                remove_blob(dir, &removed.sha256);
             }
         }
         Ok(())
@@ -194,9 +242,26 @@ impl Store {
     }
 
     pub fn read(&self, path: &Path, snapshot: &Snapshot) -> Result<Vec<u8>, HistoryError> {
-        Ok(fs::read(
-            self.dir_for(path).join("blobs").join(&snapshot.sha256),
-        )?)
+        let (blobs, vault) = (self.dir_for(path).join("blobs"), self.vault());
+        Ok(np_core::vault::Blobs { dir: &blobs, vault: &vault }.read(&snapshot.sha256)?)
+    }
+
+    /// Seal versions stored before sealing (or while it was unavailable).
+    /// Each is checked against its name (the hash of its content) before
+    /// and after, so a version is never replaced by something else. Returns
+    /// how many were sealed.
+    pub fn seal_existing(&self) -> Result<usize, HistoryError> {
+        let vault = self.vault();
+        let mut sealed = 0;
+        let Ok(dirs) = fs::read_dir(&self.root) else { return Ok(0) };
+        // No lock: each version is written whole under its own name, and a
+        // snapshot of the same content finds one copy or the other.
+        for dir in dirs.flatten().map(|e| e.path()).filter(|p| p.is_dir()) {
+            let blobs = dir.join("blobs");
+            sealed += np_core::vault::Blobs { dir: &blobs, vault: &vault }
+                .seal_plain(|name, bytes| hex(&Sha256::digest(bytes)) == name)?;
+        }
+        Ok(sealed)
     }
 
     pub fn set_label(
@@ -206,7 +271,8 @@ impl Store {
         label: Option<String>,
     ) -> Result<(), HistoryError> {
         let dir = self.dir_for(path);
-        let mut index = self.load_index(&dir)?;
+        let _lock = Self::lock(&dir)?;
+        let mut index = self.load_index_for_change(&dir)?;
         let snap = index
             .snapshots
             .iter_mut()
@@ -218,7 +284,8 @@ impl Store {
 
     pub fn delete(&self, path: &Path, id: u64) -> Result<(), HistoryError> {
         let dir = self.dir_for(path);
-        let mut index = self.load_index(&dir)?;
+        let _lock = Self::lock(&dir)?;
+        let mut index = self.load_index_for_change(&dir)?;
         let pos = index
             .snapshots
             .iter()
@@ -226,10 +293,14 @@ impl Store {
             .ok_or(HistoryError::NotFound(id))?;
         let removed = index.snapshots.remove(pos);
         if !index.snapshots.iter().any(|s| s.sha256 == removed.sha256) {
-            let _ = fs::remove_file(dir.join("blobs").join(&removed.sha256));
+            remove_blob(&dir, &removed.sha256);
         }
         self.save_index(&dir, &index)
     }
+}
+
+fn remove_blob(dir: &Path, sha: &str) {
+    np_core::vault::Blobs { dir: &dir.join("blobs"), vault: &np_core::vault::Vault::plain() }.remove(sha);
 }
 
 fn normalize(path: &Path) -> String {
@@ -342,5 +413,89 @@ mod tests {
         store.snapshot(&b, b"2", Reason::Opened, None).unwrap();
         assert_eq!(store.list(&a).unwrap().len(), 1);
         assert_eq!(store.read(&b, &store.list(&b).unwrap()[0]).unwrap(), b"2");
+    }
+
+    #[test]
+    fn two_windows_never_lose_each_others_snapshots() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("h");
+        let file = tmp.path().join("web.config");
+        let threads: Vec<_> = (0..4)
+            .map(|t| {
+                let (root, file) = (root.clone(), file.clone());
+                std::thread::spawn(move || {
+                    // A store of its own, as another process would have.
+                    let store = Store::at(root);
+                    for i in 0..15 {
+                        store.snapshot(&file, format!("{t}-{i}").as_bytes(), Reason::Saved, None).unwrap();
+                    }
+                })
+            })
+            .collect();
+        for t in threads {
+            t.join().unwrap();
+        }
+        let list = Store::at(&root).list(&file).unwrap();
+        assert_eq!(list.len(), 60, "every snapshot is kept");
+        let mut ids: Vec<u64> = list.iter().map(|s| s.id).collect();
+        ids.sort();
+        ids.dedup();
+        assert_eq!(ids.len(), 60, "ids stay unique");
+    }
+
+    #[test]
+    fn an_unreadable_index_is_set_aside_not_fatal() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = Store::at(tmp.path().join("h"));
+        let file = tmp.path().join("a.json");
+        store.snapshot(&file, b"1", Reason::Opened, None).unwrap();
+        let dir = store.dir_for(&file);
+        fs::write(dir.join("index.json"), b"{ half writ").unwrap();
+        assert!(store.list(&file).is_err(), "reading says so");
+        let snap = store.snapshot(&file, b"2", Reason::Saved, None).unwrap().unwrap();
+        assert_eq!(store.read(&file, &snap).unwrap(), b"2");
+        let kept = fs::read_dir(&dir).unwrap().flatten().any(|e| e.file_name().to_string_lossy().starts_with("index.json.unreadable-"));
+        assert!(kept, "the bad index is kept for inspection");
+    }
+
+    fn sealing_vault() -> Option<std::sync::Arc<np_core::vault::Vault>> {
+        #[cfg(windows)]
+        return Some(std::sync::Arc::new(np_core::vault::Vault::Dpapi));
+        #[allow(unreachable_code)]
+        Some(std::sync::Arc::new(np_core::vault::Vault::Testing(0x3c)))
+    }
+
+    #[test]
+    fn stored_versions_are_sealed_and_old_ones_are_sealed_in_place() {
+        let Some(vault) = sealing_vault() else { return };
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("h");
+        let file = tmp.path().join("web.config");
+        let secret = b"<add connectionString=\"Server=x;Password=Hunter2\" />";
+
+        // Before sealing existed: a plain version.
+        let old = Store::at(&root).snapshot(&file, b"Password=Old1", Reason::Opened, None).unwrap().unwrap();
+        let store = Store::at(&root).with_vault(vault);
+        assert_eq!(store.read(&file, &old).unwrap(), b"Password=Old1", "old versions still read");
+
+        let new = store.snapshot(&file, secret, Reason::Saved, None).unwrap().unwrap();
+        let dir = store.dir_for(&file).join("blobs");
+        let raw = fs::read(dir.join(format!("{}.sealed", new.sha256))).unwrap();
+        assert!(!dir.join(&new.sha256).exists(), "never under the plain name");
+        assert!(!raw.windows(7).any(|w| w == b"Hunter2"), "the secret is not on disk");
+        assert_eq!(store.read(&file, &new).unwrap(), secret);
+
+        // A file that does not match its name is never touched.
+        let odd = dir.join("0".repeat(64));
+        fs::write(&odd, b"not what the name says").unwrap();
+        assert_eq!(store.seal_existing().unwrap(), 1, "only the old version");
+        assert_eq!(fs::read(&odd).unwrap(), b"not what the name says");
+        let raw_old = fs::read(dir.join(format!("{}.sealed", old.sha256))).unwrap();
+        assert!(np_core::vault::is_sealed(&raw_old) && !raw_old.windows(4).any(|w| w == b"Old1"));
+        assert!(!dir.join(&old.sha256).exists(), "the plain copy is gone");
+        // A Sightframe from before sealing finds nothing (never sealed bytes).
+        assert!(Store::at(&root).read(&file, &old).is_err());
+        assert_eq!(store.read(&file, &old).unwrap(), b"Password=Old1");
+        assert_eq!(store.seal_existing().unwrap(), 0, "nothing twice");
     }
 }

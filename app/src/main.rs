@@ -35,6 +35,7 @@ mod panels;
 mod probe_bidi;
 mod runtime_ui;
 mod services_ui;
+mod session;
 mod settings;
 mod sources_ui;
 mod theme;
@@ -137,6 +138,9 @@ fn main() {
     }
     STARTED.get_or_init(std::time::Instant::now);
     log_panics();
+    // Sealing stored copies (DPAPI on Windows) is checked off the main
+    // thread, before the first snapshot needs it.
+    np_core::vault::warm();
     let files: Vec<PathBuf> = std::env::args_os().skip(1).map(PathBuf::from).collect();
     let requests: OpenRequests = Arc::default();
 
@@ -266,9 +270,19 @@ fn main() {
             }
             let view = cx.new(|cx| Workspace::new(window, requests, cx));
             view.update(cx, |ws, cx| {
+                // The tabs open last time come back (hot exit); files given
+                // on the command line open beside them.
+                let restored = ws.restore_session(window, cx);
+                if ws.session.store.is_some() {
+                    session::register_restart();
+                }
+                session::seal_stored_copies();
+                if let Some(why) = np_core::vault::user().unavailable() {
+                    ws.notify_info(format!("History and unsaved drafts are stored unsealed for now: {why}."), window, cx);
+                }
                 // Folders go to the sidebar; with no file to show, start on
                 // an empty tab (the welcome screen).
-                if !files.iter().any(|f| f.is_file()) {
+                if restored == 0 && !files.iter().any(|f| f.is_file()) {
                     ws.new_file(window, cx);
                 }
                 for f in &files {

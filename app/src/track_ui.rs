@@ -90,7 +90,7 @@ impl Workspace {
         let Some(store) = self.track_store.clone() else {
             return;
         };
-        if let Ok(Some(tracker)) = Tracker::open(&store, &root) {
+        if let Ok(Some(tracker)) = Tracker::open_with(&store, &root, np_core::vault::user()) {
             self.set_tracker(tracker, cx);
         }
     }
@@ -101,7 +101,7 @@ impl Workspace {
         let Some(store) = self.track_store.clone() else {
             return;
         };
-        if let Ok(Some(tracker)) = Tracker::open(&store, &root) {
+        if let Ok(Some(tracker)) = Tracker::open_with(&store, &root, np_core::vault::user()) {
             self.set_tracker(tracker, cx);
         }
         cx.notify();
@@ -236,7 +236,7 @@ impl Workspace {
             let root = folder.clone();
             let result = cx
                 .background_spawn(async move {
-                    Tracker::init(&store, &root, Rules::default(), "Initial")
+                    Tracker::init_with(&store, &root, Rules::default(), "Initial", np_core::vault::user())
                 })
                 .await;
             let _ = this.update_in(cx, |this, window, cx| match result {

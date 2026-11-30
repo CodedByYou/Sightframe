@@ -13,15 +13,15 @@ mod language;
 mod paths;
 pub mod priority;
 pub mod secrets;
+pub mod vault;
 
 pub use encoding::{
     LineEnding, TextEncoding, decode, decode_as, decode_as_checked, encode, unencodable,
 };
 pub use environment::{Environment, Risk, Segment, breadcrumb, detect_environment};
 pub use file::{
-    DiskStamp, FileError, LoadedFile, clean_path, disk_stamp, in_place_saves, interrupted_saves, load, replace_file_from,
-    replace_file_with,
-    save_atomic,
+    DiskStamp, FileError, FolderLock, LoadedFile, clean_path, disk_stamp, in_place_saves, interrupted_saves, load,
+    replace_file_from, replace_file_with, save_atomic, save_bytes, write_private,
 };
 pub use labels::{display_path, tab_labels};
 pub use language::{FileKind, detect_kind, highlight_language};

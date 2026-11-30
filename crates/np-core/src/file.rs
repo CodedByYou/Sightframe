@@ -152,6 +152,70 @@ pub fn save_atomic(
     Ok((bytes, disk_stamp(&target)))
 }
 
+/// Save `bytes` to a user's file as a save does (a temp file with the
+/// file's permissions and dates, renamed over it; retried while a virus
+/// scanner holds the file). For restoring a stored version.
+pub fn save_bytes(path: &Path, bytes: &[u8]) -> Result<Option<DiskStamp>, FileError> {
+    let target = follow_link(path);
+    write_bytes(&target, bytes)?;
+    Ok(disk_stamp(&target))
+}
+
+/// Write one of the app's own files (an index, a stored version, a draft) in
+/// one step: a uniquely named temp file next to it, flushed to disk, then
+/// renamed over it (retried while a virus scanner holds it). Never written in
+/// place: a reader sees the old file or the new one, never half of one.
+pub fn write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    let tmp = temp_path(path, "tmp");
+    let written = (|| {
+        let mut f = fs::OpenOptions::new().write(true).create_new(true).open(&tmp)?;
+        f.write_all(bytes)?;
+        f.sync_all()
+    })();
+    if let Err(e) = written {
+        platform::discard(&tmp);
+        return Err(e);
+    }
+    match platform::replace(&tmp, path, path.exists()) {
+        Ok(()) => Ok(()),
+        Err(Replace::InPlace) => {
+            platform::discard(&tmp);
+            Err(std::io::Error::other(format!("{} is in use", path.display())))
+        }
+        Err(Replace::Failed(e)) => {
+            platform::discard(&tmp);
+            Err(e)
+        }
+    }
+}
+
+/// An exclusive hold on a folder of the app's data (one history, one
+/// tracked folder) across its read-change-write, between processes: on
+/// Windows every opened file may start another Sightframe. Let go when
+/// dropped, or by the system when the process ends however it ends.
+pub struct FolderLock(#[allow(dead_code)] fs::File);
+
+impl FolderLock {
+    /// Waits up to `wait` for another process to finish.
+    pub fn acquire(dir: &Path, wait: std::time::Duration) -> std::io::Result<Self> {
+        fs::create_dir_all(dir)?;
+        let f = fs::OpenOptions::new().create(true).truncate(false).write(true).open(dir.join(".lock"))?;
+        let until = std::time::Instant::now() + wait;
+        loop {
+            match f.try_lock() {
+                Ok(()) => return Ok(Self(f)),
+                Err(fs::TryLockError::WouldBlock) if std::time::Instant::now() < until => {
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+                Err(fs::TryLockError::WouldBlock) => {
+                    return Err(std::io::Error::new(ErrorKind::WouldBlock, format!("{} is busy in another window", dir.display())));
+                }
+                Err(fs::TryLockError::Error(e)) => return Err(e),
+            }
+        }
+    }
+}
+
 /// A symlink's target (so saving replaces the target, not the link); any
 /// other path as is.
 fn follow_link(path: &Path) -> PathBuf {
