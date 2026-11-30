@@ -3,11 +3,8 @@
 # build as a download.
 #
 # Windows (the target) runs on every push to main and on pull requests.
-# The tests build with .cargo/ci.toml, which leaves dependencies unoptimized
-# in the debug test build (the dev profile optimizes them for local runs), so
-# a cold test build takes about a third of the time. A cold build (no cache
-# yet: it is saved only after a run that passes) still takes a while, hence
-# the two-hour limit; with the cache a run takes minutes.
+# A cold build (no cache yet: it is saved only after a run that passes)
+# takes about an hour, hence the two-hour limit.
 #
 # macOS runs only when started by hand (Actions > Build > Run workflow, tick
 # macOS): its runner minutes count ten times on a private repository.
@@ -52,7 +49,7 @@ jobs:
         run: cargo clippy --workspace --all-targets
 
       - name: Tests
-        run: cargo test --workspace --config .cargo/ci.toml
+        run: cargo test --workspace
 
       - name: Build (release)
         run: cargo build --release -p notepadpro
@@ -99,7 +96,7 @@ jobs:
         run: cargo clippy --workspace --all-targets
 
       - name: Tests
-        run: cargo test --workspace --config .cargo/ci.toml
+        run: cargo test --workspace
 
       - name: Build the app bundle (release)
         run: scripts/bundle-macos.sh release

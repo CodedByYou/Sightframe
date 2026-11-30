@@ -1,7 +1,0 @@
-# CI only (`cargo test --config .cargo/ci.toml`): don't optimize dependencies
-# in the debug test build. The dev profile optimizes them so the editor stays
-# quick in local debug runs, but that made a cold test build cost nearly as
-# much as the release one. With them unoptimized it compiles in about a third
-# of the time and the tests run just as fast. Not loaded by local builds.
-[profile.dev.package."*"]
-opt-level = 0
