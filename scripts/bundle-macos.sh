@@ -48,4 +48,12 @@ cat > "$APP/Contents/Info.plist" <<PLIST
 </dict>
 </plist>
 PLIST
+# Sign the whole bundle (ad hoc: no Apple certificate). The linker signs only
+# the program inside, which leaves the bundle's signature invalid, and macOS
+# then calls a downloaded copy "damaged" with no way to open it. Ad hoc, it
+# says the developer cannot be verified and offers Open Anyway in System
+# Settings ▸ Privacy & Security.
+xattr -cr "$APP"
+codesign --force --sign - "$APP"
+codesign --verify --strict "$APP"
 echo "Built $APP"
