@@ -426,21 +426,42 @@ mod tests {
                 std::thread::spawn(move || {
                     // A store of its own, as another process would have.
                     let store = Store::at(root);
-                    for i in 0..15 {
-                        store.snapshot(&file, format!("{t}-{i}").as_bytes(), Reason::Saved, None).unwrap();
-                    }
+                    (0..15)
+                        .filter_map(|i| store.snapshot(&file, format!("{t}-{i}").as_bytes(), Reason::Saved, None).err())
+                        .map(|e| format!("window {t}: {e}"))
+                        .collect::<Vec<_>>()
                 })
             })
             .collect();
-        for t in threads {
-            t.join().unwrap();
-        }
+        // Every window finishes before anything is checked (and before the
+        // folder is removed under the others).
+        let failed: Vec<String> = threads.into_iter().flat_map(|t| t.join().unwrap()).collect();
+        assert!(failed.is_empty(), "snapshots not stored: {failed:?}");
         let list = Store::at(&root).list(&file).unwrap();
         assert_eq!(list.len(), 60, "every snapshot is kept");
         let mut ids: Vec<u64> = list.iter().map(|s| s.id).collect();
         ids.sort();
         ids.dedup();
         assert_eq!(ids.len(), 60, "ids stay unique");
+    }
+
+    #[test]
+    fn a_history_held_by_another_window_says_busy() {
+        // The app keeps such a version and tries again (it tells this case
+        // apart by the error kind), instead of losing it.
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("h");
+        let store = Store::at(&root);
+        let file = tmp.path().join("web.config");
+        store.snapshot(&file, b"1", Reason::Opened, None).unwrap();
+        let other_window = np_core::FolderLock::acquire(&store.dir_for(&file), LOCK_WAIT).unwrap();
+        match store.snapshot(&file, b"2", Reason::Saved, None) {
+            Err(HistoryError::Io(e)) => assert_eq!(e.kind(), std::io::ErrorKind::WouldBlock),
+            other => panic!("expected busy, got {other:?}"),
+        }
+        drop(other_window);
+        store.snapshot(&file, b"2", Reason::Saved, None).unwrap();
+        assert_eq!(store.list(&file).unwrap().len(), 2);
     }
 
     #[test]

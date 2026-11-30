@@ -99,6 +99,9 @@ pub struct Workspace {
     pub(crate) ignore_keys_input: Entity<InputState>,
     pub(crate) ignore_lines_input: Entity<InputState>,
     pub(crate) history: Option<Store>,
+    /// Versions History could not take because another window held it the
+    /// whole time: tried again on the next ticks instead of being lost.
+    history_retry: std::cell::RefCell<std::collections::VecDeque<PendingSnapshot>>,
     pub(crate) history_list: Vec<Snapshot>,
     pub(crate) iis: Option<IisState>,
     pub(crate) track: Option<crate::track_ui::TrackView>,
@@ -253,6 +256,7 @@ impl Workspace {
                         this.settings.save();
                     }
                     this.session_tick(cx);
+                    this.retry_snapshots();
                 });
                 let Ok(list) = this.update(cx, |this, _| this.watch_list()) else {
                     break;
@@ -335,6 +339,7 @@ impl Workspace {
             ignore_keys_input,
             ignore_lines_input,
             history: Store::open_default().ok(),
+            history_retry: Default::default(),
             history_list: Vec::new(),
             iis: None,
             track: None,
@@ -468,9 +473,40 @@ impl Workspace {
         if probe_mode() {
             return false;
         }
-        match &self.history {
-            Some(store) => store.snapshot(path, bytes, reason, label).is_ok(),
-            None => false,
+        let Some(store) = &self.history else {
+            return false;
+        };
+        match store.snapshot(path, bytes, reason, label.clone()) {
+            Ok(_) => true,
+            Err(e) if history_busy(&e) => {
+                let mut retry = self.history_retry.borrow_mut();
+                retry.push_back(PendingSnapshot { path: path.to_path_buf(), bytes: bytes.to_vec(), reason, label });
+                // Bounded: the oldest go first if another window holds History for long.
+                while retry.len() > RETRY_MAX
+                    || retry.iter().map(|p| p.bytes.len()).sum::<usize>() > RETRY_MAX_BYTES && retry.len() > 1
+                {
+                    retry.pop_front();
+                }
+                false
+            }
+            Err(_) => false,
+        }
+    }
+
+    /// Store the versions that found History busy, oldest first; those still
+    /// refused wait for the next tick.
+    fn retry_snapshots(&self) {
+        let Some(store) = &self.history else {
+            return;
+        };
+        let mut retry = self.history_retry.borrow_mut();
+        while let Some(p) = retry.front() {
+            match store.snapshot(&p.path, &p.bytes, p.reason, p.label.clone()) {
+                Err(e) if history_busy(&e) => break,
+                _ => {
+                    retry.pop_front();
+                }
+            }
         }
     }
 
@@ -3582,4 +3618,20 @@ struct SaveChecks {
 
 impl SaveChecks {
     const ALL: Self = Self { disk: true, lossy: true };
+}
+
+/// A version History could not take yet (see `Workspace::history_retry`).
+struct PendingSnapshot {
+    path: PathBuf,
+    bytes: Vec<u8>,
+    reason: Reason,
+    label: Option<String>,
+}
+
+const RETRY_MAX: usize = 16;
+const RETRY_MAX_BYTES: usize = 64 << 20;
+
+/// History was held by another window for the whole wait.
+fn history_busy(e: &np_history::HistoryError) -> bool {
+    matches!(e, np_history::HistoryError::Io(io) if io.kind() == std::io::ErrorKind::WouldBlock)
 }

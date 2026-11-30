@@ -197,21 +197,32 @@ pub struct FolderLock(#[allow(dead_code)] fs::File);
 
 impl FolderLock {
     /// Waits up to `wait` for another process to finish.
+    ///
+    /// The wait is the system's own blocking lock, on a helper thread, so
+    /// waiters are served as the lock frees up. Polling with `try_lock` was
+    /// not fair: a window storing several versions in a row took the lock
+    /// back the moment it let go, and one waiting in another window could
+    /// lose every race until it gave up. If the caller gives up, the helper
+    /// keeps waiting and lets go at once when it gets the lock.
     pub fn acquire(dir: &Path, wait: std::time::Duration) -> std::io::Result<Self> {
         fs::create_dir_all(dir)?;
         let f = fs::OpenOptions::new().create(true).truncate(false).write(true).open(dir.join(".lock"))?;
-        let until = std::time::Instant::now() + wait;
-        loop {
-            match f.try_lock() {
-                Ok(()) => return Ok(Self(f)),
-                Err(fs::TryLockError::WouldBlock) if std::time::Instant::now() < until => {
-                    std::thread::sleep(std::time::Duration::from_millis(10));
-                }
-                Err(fs::TryLockError::WouldBlock) => {
-                    return Err(std::io::Error::new(ErrorKind::WouldBlock, format!("{} is busy in another window", dir.display())));
-                }
-                Err(fs::TryLockError::Error(e)) => return Err(e),
-            }
+        match f.try_lock() {
+            Ok(()) => return Ok(Self(f)),
+            Err(fs::TryLockError::WouldBlock) => {}
+            Err(fs::TryLockError::Error(e)) => return Err(e),
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::Builder::new()
+            .name("folder lock".into())
+            .spawn(move || {
+                // Dropped unsent (unlocked) if the caller stopped waiting.
+                let _ = tx.send(f.lock().map(|()| f));
+            })?;
+        match rx.recv_timeout(wait) {
+            Ok(Ok(f)) => Ok(Self(f)),
+            Ok(Err(e)) => Err(e),
+            Err(_) => Err(std::io::Error::new(ErrorKind::WouldBlock, format!("{} is busy in another window", dir.display()))),
         }
     }
 }
