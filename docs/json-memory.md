@@ -177,7 +177,7 @@ maintaining our own copy of a 150 k-line dependency pinned to 0.11.0.
 
 ## gpui-base patches (vendor/gpui-base, see its PATCHES.md)
 
-Two small changes in a vendored copy of gpui-base 0.11.0:
+Two small changes in a vendored copy of gpui-base (made on 0.11.0, carried to 0.12.0):
 
 | 26 MB JSON, median of 3 | Peak | Settled |
 |---|---|---|

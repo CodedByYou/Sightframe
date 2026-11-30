@@ -1,6 +1,6 @@
-# NotePad Pro patches to gpui-pre 0.3.14
+# NotePad Pro patches to gpui-pre 0.3.15
 
-This is gpui-pre 0.3.14 from crates.io (Apache-2.0, see LICENSE-APACHE), used
+This is gpui-pre 0.3.15 from crates.io (Apache-2.0, see LICENSE-APACHE), used
 through `[patch.crates-io]` in the workspace `Cargo.toml`, with this change.
 Search for "NotePad Pro patch" to find it.
 
@@ -34,5 +34,5 @@ fixed right-to-left hit-testing) and update this file.
 The published package cannot run its own tests: they read two fonts and use
 the `util_macros` / `perf` crates from the zed monorepo. `scripts/vendor_tests.sh`
 fetches just those (sparse, shallow clone of zed-industries/zed), lays them
-out as the monorepo does, and runs the full suite: 461 passed, 2 ignored by
+out as the monorepo does, and runs the full suite: 501 passed, 2 ignored by
 upstream, 0 failed, including 4 new right-to-left mapping tests.

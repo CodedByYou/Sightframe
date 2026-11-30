@@ -51,6 +51,9 @@ pub(super) struct FoldMap {
     /// Used for lazy evaluation to avoid expensive rebuilds on every text change
     needs_rebuild: bool,
 
+    /// Bumped whenever the folded ranges change.
+    version: usize,
+
     /// Cached wrap_row_count from last rebuild
     /// Used to detect if WrapMap changed and rebuild is needed
     cached_wrap_row_count: usize,
@@ -66,6 +69,7 @@ impl FoldMap {
             folded: Vec::new(),
             needs_rebuild: true,
             cached_wrap_row_count: 0,
+            version: 0,
         }
     }
 
@@ -169,6 +173,7 @@ impl FoldMap {
         // Remove any folded ranges that are no longer in candidates.
         // NotePad Pro patch: a kept fold takes the candidate's end, which
         // may have moved, and the projection is rebuilt.
+        let had_folds = !self.folded.is_empty();
         let candidates = &self.candidates;
         self.folded.retain_mut(|fold| {
             match candidates.binary_search_by_key(&fold.start_line, |c| c.start_line) {
@@ -179,32 +184,35 @@ impl FoldMap {
                 Err(_) => false,
             }
         });
+        if !self.folded.is_empty() || had_folds {
+            self.version = self.version.wrapping_add(1);
+        }
         self.needs_rebuild = true;
     }
 
     /// Merge new candidates extracted from an edited region into existing candidates.
     ///
     /// Replaces candidates within [edit_start_line, edit_end_line] with `new_candidates`,
-    /// keeping candidates outside the edit range intact.
+    /// keeping candidates outside the edit range intact. A new candidate replaces an
+    /// old one with the same start line, so a range that grew past the edit keeps
+    /// its new end.
     pub(super) fn merge_candidates_for_edit(
         &mut self,
         edit_start_line: usize,
         edit_end_line: usize,
-        new_candidates: Vec<FoldRange>,
+        mut new_candidates: Vec<FoldRange>,
     ) {
         // Remove old candidates within the edit range (already done by adjust_folds_for_edit)
-        // But do it again in case adjust wasn't called or range differs.
-        // NotePad Pro patch: a new candidate also replaces an old one with
-        // the same start (one around the edit, which is now kept).
-        self.candidates.retain(|c| {
-            (c.start_line < edit_start_line || c.start_line > edit_end_line)
-                && !new_candidates.iter().any(|n| n.start_line == c.start_line)
-        });
-
-        // Add new candidates
-        self.candidates.extend(new_candidates);
-        self.candidates.sort_by_key(|r| r.start_line);
-        self.candidates.dedup_by_key(|r| r.start_line);
+        // But do it again in case adjust wasn't called or range differs
+        new_candidates.extend(
+            self.candidates
+                .drain(..)
+                .filter(|c| c.start_line < edit_start_line || c.start_line > edit_end_line),
+        );
+        // The sort is stable, so the new candidate leads its start line and survives dedup.
+        new_candidates.sort_by_key(|r| r.start_line);
+        new_candidates.dedup_by_key(|r| r.start_line);
+        self.candidates = new_candidates;
     }
 
     /// Set a fold at the given start_line (must be in candidates)
@@ -217,12 +225,17 @@ impl FoldMap {
                     self.folded.push(*candidate);
                     self.folded.sort_by_key(|r| r.start_line);
                     self.needs_rebuild = true;
+                    self.version = self.version.wrapping_add(1);
                 }
             }
         } else {
             // Remove from folded
+            let folded = self.folded.len();
             self.folded.retain(|f| f.start_line != start_line);
             self.needs_rebuild = true;
+            if self.folded.len() != folded {
+                self.version = self.version.wrapping_add(1);
+            }
         }
     }
 
@@ -248,6 +261,12 @@ impl FoldMap {
         &self.candidates
     }
 
+    /// A number that changes whenever the folded ranges change.
+    #[inline]
+    pub(super) fn version(&self) -> usize {
+        self.version
+    }
+
     /// Get all currently folded ranges
     #[inline]
     pub(super) fn folded_ranges(&self) -> &[FoldRange] {
@@ -257,7 +276,10 @@ impl FoldMap {
     /// Clear all folds
     #[inline]
     pub(super) fn clear_folds(&mut self) {
-        self.folded.clear();
+        if !self.folded.is_empty() {
+            self.folded.clear();
+            self.version = self.version.wrapping_add(1);
+        }
     }
 
     /// Adjust folds and candidates after a text edit.
@@ -308,6 +330,9 @@ impl FoldMap {
                 false
             }
         };
+        if !self.folded.is_empty() {
+            self.version = self.version.wrapping_add(1);
+        }
         self.folded.retain_mut(|r| adjust(r, true));
         self.candidates.retain_mut(|r| adjust(r, false));
         self.needs_rebuild = true;
@@ -542,5 +567,26 @@ mod tests {
         assert_eq!(m.folded, [FoldRange::new(2, 9)]);
         m.set_candidates(vec![FoldRange::new(12, 14)]);
         assert!(m.folded.is_empty());
+    }
+
+    #[test]
+    fn merged_candidate_replaces_the_old_one_on_its_start_line() {
+        let mut fold_map = FoldMap::new();
+        fold_map.set_candidates(vec![
+            FoldRange::new(0, 9),
+            FoldRange::new(1, 3),
+            FoldRange::new(6, 8),
+        ]);
+        // An edit on line 4 extended the range starting on line 1; the one on
+        // line 0 encloses it and is extracted again unchanged.
+        fold_map.merge_candidates_for_edit(4, 4, vec![FoldRange::new(0, 9), FoldRange::new(1, 4)]);
+        assert_eq!(
+            fold_map.fold_candidates(),
+            &[
+                FoldRange::new(0, 9),
+                FoldRange::new(1, 4),
+                FoldRange::new(6, 8),
+            ]
+        );
     }
 }

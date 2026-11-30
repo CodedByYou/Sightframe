@@ -1,15 +1,13 @@
-# NotePad Pro patches to gpui-base 0.11.0
+# NotePad Pro patches to gpui-base 0.12.0
 
-This is gpui-base 0.11.0 from crates.io (Apache-2.0, see LICENSE-APACHE),
+This is gpui-base 0.12.0 from crates.io (Apache-2.0, see LICENSE-APACHE),
 used through `[patch.crates-io]` in the workspace `Cargo.toml`, with these
 changes. Search for "NotePad Pro patch" to find them.
 
-1. **Accessibility on large documents** (`src/input/base/state.rs`). While an
-   accessibility client is connected (VoiceOver, UI automation, many
-   utilities), the editor copied its whole text and split it into
-   accessibility text runs on every frame. A 26 MB file went past 3–5 GB
-   within seconds at 100 % CPU. Documents over `A11Y_MAX_TEXT_BYTES` (1 MB)
-   no longer expose their value; smaller ones are unchanged.
+1. *(Dropped in 0.12.0.)* **Accessibility on large documents**: upstream
+   now exposes only an excerpt around the caret for multi-line documents over
+   1 MB (`src/input/base/a11y_text.rs`, upstream #4110), which also keeps
+   screen readers working there; our patch exposed nothing above 1 MB.
 
 3. **One-row lines store no row list** (`text_wrapper.rs`, plus the call
    sites in `input/base/element.rs` and `input/base/state.rs`). Each line's
@@ -29,7 +27,8 @@ changes. Search for "NotePad Pro patch" to find them.
    left and right edges are now put in screen order. Goes with the
    right-to-left caret mapping patched in vendor/gpui-pre.
 
-5. **Squiggle colours default to the theme** (`src/input/editor/highlighting.rs`,
+5. **Squiggle colours default to the theme** (upstream 0.12 defaults the
+   error colour only; ours also sets warning, info and hint) (`src/input/editor/highlighting.rs`,
    `InputEditorStyle::resolved`). The colours of diagnostic underlines stayed
    transparent unless the app set them, so problems were never underlined.
    They now default to the theme's semantic tokens, like the other editor
@@ -65,11 +64,11 @@ drop them if upstream fixed the problem) and update this file.
 
 ## Tests
 
-`scripts/vendor_tests.sh` runs this crate's full suite (and gpui-pre's). With
-all ten patches: 1,809 passed, 0 failed (cursor and selection across wrapped
-lines, folding, undo/redo, resizing with wrap, the new tests for compact
-per-line records, including lengths past 32 bits saturating, and for fold
-ranges across edits).
+`scripts/vendor_tests.sh` runs this crate's full suite (and gpui-pre's). On
+0.12.0 with the nine patches: 1,888 passed, 0 failed (cursor and selection
+across wrapped lines, folding, undo/redo, resizing with wrap, the tests for
+compact per-line records, including lengths past 32 bits saturating, for fold
+ranges across edits, and upstream's new fold merge test).
 
 7. **Typing glow** (new `src/input/base/typing_glow.rs`; hooks in
    `input/base/state.rs`, `input/base/element.rs`, `input/mod.rs`). Optional
@@ -95,14 +94,17 @@ ranges across edits).
    with it, and an edit within one line (typing, Enter) keeps the ranges that
    start or end on that line; only an edit over several lines drops the
    ranges starting or ending inside it. A range the highlighter supplies
-   for an edit replaces a kept one with the same start. Folded ranges keep
+   for an edit replaces a kept one with the same start (in 0.12.0 upstream's
+   own `merge_candidates_for_edit` does this, #4103, and is used as is).
+   Folded ranges keep
    the old rule (an edit they touch unfolds them, so an undo or a replace in
    hidden lines shows its result), except typing on a fold's first or last
    line that adds no line. When fold candidates are replaced, a fold that is
    kept takes the new range's end. `set_external_fold_candidates` lets the application supply
    all ranges (NotePad Pro works them out after each edit): edits then only
    shift them and the highlighter is not asked, until the highlighter
-   changes. Five new tests.
+   changes. Five new tests. In 0.12.0 the fold map's new `version` counter
+   (upstream #4100) is also bumped where these rules change folded ranges.
 
 9. **Tab for the application first** (`src/input/editor/mod.rs`,
    `src/input/base/kind.rs`, exported from `src/input/mod.rs`).
