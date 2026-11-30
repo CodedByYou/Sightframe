@@ -20,6 +20,21 @@ the network is when you press *Test connection*, which checks that a server
 answers on its port. The dependency tree has no HTTP client, TLS or socket
 crate, and `deny.toml` keeps it that way.
 
+## Download
+
+[**Get the latest release**](https://github.com/CodedByYou/Sightframe/releases/latest):
+`Sightframe-macos.zip` (Apple silicon, about 14 MB) or
+`Sightframe-windows-x64.zip` (one portable `.exe`, about 17 MB).
+
+The builds aren't signed with an Apple or Microsoft certificate yet, so the
+first launch needs one extra step:
+
+- **macOS:** unzip and drag Sightframe to Applications. The first time, macOS
+  says it can't verify it: click *Done*, then **System Settings ▸ Privacy &
+  Security ▸ Open Anyway**.
+- **Windows:** unzip anywhere and run `notepadpro.exe`. If SmartScreen says
+  *Windows protected your PC*, click **More info ▸ Run anyway**.
+
 ## How fast, how much memory
 
 Time from launch to the file on screen, and the most memory it used along
@@ -160,7 +175,7 @@ Apple-silicon MacBook.
 | Windows (the target) | CI builds, tests and starts it on every push to main. The editor, big logs, deploys and the IIS tab have been run on a Windows Server 2025 VM. |
 | macOS | Where it's developed and used every day; Apple silicon. CI builds and tests it on request. |
 | Linux | Not tried. |
-| Releases | None yet. Builds come from CI (Actions ▸ Build ▸ the run's artifacts). The `.exe` is not signed, so SmartScreen warns on first run. |
+| Releases | [Downloads](https://github.com/CodedByYou/Sightframe/releases/latest) for macOS (Apple silicon) and Windows (x64). Not signed with an Apple or Microsoft certificate yet, so the first launch asks once (see below). |
 
 ## Build it
 
