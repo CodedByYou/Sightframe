@@ -1,8 +1,13 @@
 # Sightframe
 
-**An offline editor for the files you touch during a deployment, and a
-pocket toolbox for the Windows server they land on. Runs on Windows and
-macOS.**
+**A fast, plain, offline editor for macOS and Windows: the Notepad the Mac
+never had, that also knows config files, big logs and the IIS server they
+end up on.**
+
+<picture>
+  <source media="(prefers-color-scheme: light)" srcset="docs/screenshots/files-light.png">
+  <img alt="Sightframe on a Mac: production and staging appsettings.json side by side in the sidebar, and the Keys panel showing which file each setting comes from" src="docs/screenshots/files.png">
+</picture>
 
 `appsettings.json`, `web.config`, `NLog.config`, a 1.5 GB log at 2 a.m.:
 Sightframe opens them fast, tells you what is wrong in words a tired person
@@ -97,6 +102,33 @@ too: quick to open, plain text, saved exactly as it was found.
   clicked, and an optional typing glow.
 
 The full list, with the details, is in [docs/features.md](docs/features.md).
+
+## A look around
+
+**A web.config that will not load.** The duplicate `<mimeMap>` is underlined,
+and the message says what IIS will do (HTTP 500.19) and how to fix it.
+
+![A web.config with a duplicate mimeMap: the error under the line, its message on hover, and the Health panel](docs/screenshots/health.png)
+
+**Staging against production.** The settings that differ, by key, with
+buttons to copy a value across, above the line diff.
+
+![Comparing staging and production appsettings.json: three settings differ in the Features section](docs/screenshots/compare.png)
+
+**A 1.5 GB log.** 14.5 million lines, every error found and only those lines
+shown, without loading the file.
+
+![The large-file viewer on a 1.5 GB log, filtered to its 21,979 error lines](docs/screenshots/biglog.png)
+
+**IIS on the server.** Pools, the sites and applications each one runs, and
+Recycle / Stop that ask first. (Demo data here; on Windows it reads the
+server's own IIS.)
+
+![The IIS tab: application pools on the left, ApiPool's settings and its two sites on the right](docs/screenshots/iis.png)
+
+**Markdown with diagrams.** Mermaid drawn in the app's own theme.
+
+![The Markdown preview of a deployment note with a checklist, a table and a Mermaid flowchart](docs/screenshots/preview.png)
 
 ## On the Mac
 
