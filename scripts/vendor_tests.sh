@@ -65,7 +65,7 @@ default = []
 cli = ["dep:serde_json"]
 
 [dependencies]
-collections = { package = "gpui-pre-collections", version = "=0.3.14" }
+collections = { package = "gpui-pre-collections", version = "=0.3.15" }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", optional = true }
 
