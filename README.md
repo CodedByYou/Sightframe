@@ -23,15 +23,15 @@ crate, and `deny.toml` keeps it that way.
 ## Download
 
 [**Get the latest release**](https://github.com/CodedByYou/Sightframe/releases/latest):
-`Sightframe-macos.zip` (Apple silicon, about 14 MB) or
+`Sightframe-macos.dmg` (Apple silicon, about 10 MB) or
 `Sightframe-windows-x64.zip` (one portable `.exe`, about 17 MB).
 
 The builds aren't signed with an Apple or Microsoft certificate yet, so the
 first launch needs one extra step:
 
-- **macOS:** unzip and drag Sightframe to Applications. The first time, macOS
-  says it can't verify it: click *Done*, then **System Settings ▸ Privacy &
-  Security ▸ Open Anyway**.
+- **macOS:** open the `.dmg` and drag Sightframe to Applications. The first
+  time, macOS says it can't verify it: click *Done*, then **System Settings ▸
+  Privacy & Security ▸ Open Anyway**.
 - **Windows:** unzip anywhere and run `notepadpro.exe`. If SmartScreen says
   *Windows protected your PC*, click **More info ▸ Run anyway**.
 

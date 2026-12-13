@@ -108,10 +108,10 @@ jobs:
           grep -q '^ready_ms=' probe.txt
 
       - name: Package
-        run: ditto -c -k --keepParent target/release/Sightframe.app Sightframe-macos.zip
+        run: scripts/dmg-macos.sh Sightframe-macos.dmg
 
       - uses: actions/upload-artifact@v4
         with:
           name: Sightframe-macos
-          path: Sightframe-macos.zip
+          path: Sightframe-macos.dmg
           retention-days: 14

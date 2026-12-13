@@ -38,7 +38,7 @@ lsp-types = { version = "0.97.0", features = ["proposed"] }
 mimalloc = { version = "0.1.52", default-features = false }
 libmimalloc-sys = { version = "0.1", default-features = false, features = ["extended"] }
 rquickjs = "0.14"
-resvg = "0.46"
+resvg = "0.49"
 markdown = "1.0.0"
 
 # Benchmark windows: click-through (app/src/main.rs `click_through`).
