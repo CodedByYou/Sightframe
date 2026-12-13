@@ -1041,6 +1041,9 @@ pub fn render_iis(ws: &Workspace, v: &IisView, cx: &mut Context<Workspace>) -> A
         .child(div().w(px(220.)).flex_shrink(1.).child(Input::new(&v.filter).small().cleanable(true)))
         .when(v.server.is_some(), |el| {
             let ws_new = cx.entity().downgrade();
+            // "Application in a site": the selected site, else one to choose
+            // (never a guess: the first is usually Default Web Site).
+            let pre = Some(v.selected_site.clone().unwrap_or_default());
             el.child(
                 Button::new("iis-new")
                     .icon(IconName::Plus)
@@ -1049,9 +1052,12 @@ pub fn render_iis(ws: &Workspace, v: &IisView, cx: &mut Context<Workspace>) -> A
                     .ghost()
                     .disabled(v.applying)
                     .dropdown_menu(move |menu, _, _| {
-                        let (a, b) = (ws_new.clone(), ws_new.clone());
+                        let (a, b, c, pre) = (ws_new.clone(), ws_new.clone(), ws_new.clone(), pre.clone());
                         menu.item(PopupMenuItem::new("New site…").on_click(move |_, window, cx| {
                             let _ = a.update(cx, |this, cx| this.iis_edit(Form::NewSite, None, window, cx));
+                        }))
+                        .item(PopupMenuItem::new("Application in a site…").on_click(move |_, window, cx| {
+                            let _ = c.update(cx, |this, cx| this.iis_edit_into(Form::NewSite, None, pre.clone(), window, cx));
                         }))
                         .item(PopupMenuItem::new("New application pool…").on_click(move |_, window, cx| {
                             let _ = b.update(cx, |this, cx| this.iis_edit(Form::NewPool, None, window, cx));

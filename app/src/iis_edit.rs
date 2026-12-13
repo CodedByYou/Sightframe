@@ -85,6 +85,20 @@ pub struct IisEdit {
     /// New site: the name last filled in from the folder (replaced while the
     /// person has not typed their own).
     auto_name: Option<String>,
+    /// New site from a folder: the existing sites it can go into instead.
+    sites: Vec<SiteChoice>,
+    /// Set: the folder becomes an application of this site, not a new site.
+    into_site: Option<String>,
+    /// Opened as "Application in a site" with no site chosen yet: no new
+    /// site is offered until one is picked (or "A new site" is).
+    pick_site: bool,
+    /// That application's URL path (`/api`).
+    app_path: Entity<InputState>,
+    /// The path last filled in from the folder (replaced while the person
+    /// has not typed their own).
+    auto_path: Option<String>,
+    /// The application it would be below: (appcmd name, pool, web.config).
+    parent: Option<(String, String, Option<PathBuf>)>,
     _subs: Vec<Subscription>,
 }
 
@@ -139,11 +153,79 @@ fn pool_name_from(s: &str) -> String {
     s.chars().map(|c| if c.is_alphanumeric() || "-_.".contains(c) { c } else { '-' }).collect()
 }
 
-/// The web.config edit that goes with a new application, if any.
-fn webconfig_edit(form: &Form, inherits: &Result<Option<Vec<String>>, String>, exclude: bool) -> Option<(PathBuf, Vec<String>)> {
-    match (form, inherits) {
-        (Form::Promote { parent_web_config: Some(p), .. }, Ok(Some(sections))) if exclude => Some((p.clone(), sections.clone())),
-        _ => None,
+/// An existing site a folder can be added to, as an application of it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SiteChoice {
+    pub name: String,
+    /// As shown: the label given to it in Sightframe, else IIS's name.
+    pub title: String,
+    /// Where it answers: `api.contoso.com, *:8080`.
+    pub addresses: String,
+    /// Its applications: (URL path, appcmd name, pool, web.config on this machine).
+    pub apps: Vec<(String, String, String, Option<PathBuf>)>,
+}
+
+/// `api.contoso.com`, `api.contoso.com:8443`, `any name :8080`: one web
+/// binding as people know it (no port for a host name on http 80 or https
+/// 443; always the port for a binding without one, which answers every name).
+fn binding_label(b: &np_iis_manager::Binding) -> String {
+    if b.host.is_empty() {
+        return format!("any name :{}", b.port);
+    }
+    let default = (b.protocol == "http" && b.port == "80") || (b.protocol == "https" && b.port == "443");
+    if default { b.host.to_lowercase() } else { format!("{}:{}", b.host.to_lowercase(), b.port) }
+}
+
+/// Every web binding of `site`, without repeats.
+pub(crate) fn site_addresses(site: &np_iis_manager::Site) -> String {
+    let mut out: Vec<String> = Vec::new();
+    for b in site.bindings.iter().filter(|b| b.is_web()) {
+        let l = binding_label(b);
+        if !out.contains(&l) {
+            out.push(l);
+        }
+    }
+    if out.is_empty() { "no web address".into() } else { out.join(", ") }
+}
+
+/// The URL path of a new application: `/api`, `/api/v2` (a leading `/` is
+/// added; no trailing one).
+fn check_app_path(p: &str) -> Result<String, String> {
+    let t = p.trim().trim_end_matches('/');
+    if t.is_empty() {
+        return Err("Path: where it answers below the site, e.g. /api.".into());
+    }
+    let t = if t.starts_with('/') { t.to_string() } else { format!("/{t}") };
+    if t.split('/').skip(1).any(|s| s.is_empty() || s == "." || s == "..") || t.chars().any(|c| "\\?*:\"<>|%#".contains(c)) {
+        return Err(format!("Path: \"{p}\" is not a URL path such as /api or /api/v2."));
+    }
+    Ok(t)
+}
+
+/// The application a new one at `path` is below: the deepest whose path is
+/// `path`'s parent (the site's root `/` if none).
+fn parent_app<'a>(apps: &'a [(String, String, String, Option<PathBuf>)], path: &str) -> Option<&'a (String, String, String, Option<PathBuf>)> {
+    let path = path.to_lowercase();
+    apps.iter()
+        .filter(|(p, ..)| {
+            let p = p.trim_end_matches('/').to_lowercase();
+            p.is_empty() || path.starts_with(&format!("{p}/"))
+        })
+        .max_by_key(|(p, ..)| p.trim_end_matches('/').len())
+}
+
+/// What a new application inherits from its parent's web.config.
+fn read_inherits(parent_web_config: Option<&PathBuf>) -> Result<Option<Vec<String>>, String> {
+    match parent_web_config {
+        None => Ok(None),
+        Some(p) => match std::fs::read_to_string(p) {
+            Err(e) => Err(format!("Could not read {}: {e}", p.display())),
+            Ok(text) => match np_formats::webconfig::inheritance(&text) {
+                Ok(np_formats::webconfig::Inheritance::Inherited(s)) => Ok(Some(s)),
+                Ok(np_formats::webconfig::Inheritance::Excluded) => Ok(None),
+                Err(e) => Err(e),
+            },
+        },
     }
 }
 
@@ -188,6 +270,7 @@ impl IisEdit {
         demo: bool,
         form: Form,
         review: Option<Vec<Change>>,
+        sites: Vec<SiteChoice>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -210,19 +293,7 @@ impl IisEdit {
         // inherit from the parent's web.config.
         let (site_pool, inherits) = match &form {
             Form::Promote { parent, parent_web_config, .. } => {
-                let pool = server.app_by_id(parent).map(|a| a.pool.clone());
-                let inherits = match parent_web_config {
-                    None => Ok(None),
-                    Some(p) => match std::fs::read_to_string(p) {
-                        Err(e) => Err(format!("Could not read {}: {e}", p.display())),
-                        Ok(text) => match np_formats::webconfig::inheritance(&text) {
-                            Ok(np_formats::webconfig::Inheritance::Inherited(s)) => Ok(Some(s)),
-                            Ok(np_formats::webconfig::Inheritance::Excluded) => Ok(None),
-                            Err(e) => Err(e),
-                        },
-                    },
-                };
-                (pool, inherits)
+                (server.app_by_id(parent).map(|a| a.pool.clone()), read_inherits(parent_web_config.as_ref()))
             }
             _ => (None, Ok(None)),
         };
@@ -242,18 +313,37 @@ impl IisEdit {
             }
             _ => String::new(),
         };
-        let pool_name = input(suggested, "Same as the site's name", window, cx);
+        let pool_name = input(
+            suggested,
+            if form == Form::NewSite { "Named after the site, or the application's path" } else { "Same as the site's name" },
+            window,
+            cx,
+        );
         let folder = input(folder_value, r"C:\inetpub\MySite", window, cx);
-        let subs = vec![cx.subscribe_in(&folder, window, |this: &mut Self, _, e: &InputEvent, window, cx| {
-            if matches!(e, InputEvent::Change) {
-                this.folder_changed(window, cx);
-            }
-        })];
+        let app_path = input(String::new(), "/api", window, cx);
+        let subs = vec![
+            cx.subscribe_in(&folder, window, |this: &mut Self, _, e: &InputEvent, window, cx| {
+                if matches!(e, InputEvent::Change) {
+                    this.folder_changed(window, cx);
+                }
+            }),
+            cx.subscribe_in(&app_path, window, |this: &mut Self, _, e: &InputEvent, _, cx| {
+                if matches!(e, InputEvent::Change) {
+                    this.find_parent(cx);
+                }
+            }),
+        ];
         IisEdit {
             show_commands: false,
             pool_name,
             detected: None,
             auto_name: None,
+            sites,
+            into_site: None,
+            pick_site: false,
+            app_path,
+            auto_path: None,
+            parent: None,
             _subs: subs,
             ws,
             elevated,
@@ -338,6 +428,40 @@ impl IisEdit {
                 }
                 Ok(vec![Change::AddPool { name, settings: self.settings(cx)? }])
             }
+            Form::NewSite if self.into_site.is_some() => {
+                let site = self.into_site.clone().unwrap_or_default();
+                if self.server.site(&site).is_none() {
+                    return Err(format!("There is no site named {site} any more: read IIS again."));
+                }
+                let folder = Self::text(&self.folder, cx);
+                if folder.is_empty() {
+                    return Err("Choose the application's folder.".into());
+                }
+                let path = check_app_path(&Self::text(&self.app_path, cx))?;
+                if let Some(what) = self.server.path_taken(&site, &path) {
+                    return Err(format!("{site}{path} is already {what}: choose another path."));
+                }
+                if let Err(e) = &self.inherits {
+                    return Err(format!("{e}. Fix the parent's web.config first."));
+                }
+                let mut changes = Vec::new();
+                let pool = match &self.site_pool {
+                    Some(p) => p.clone(),
+                    None => {
+                        let typed = Self::text(&self.pool_name, cx);
+                        let pool = if typed.is_empty() { pool_name_from(path.rsplit('/').next().unwrap_or(&path)) } else { typed };
+                        self.check_name(&pool, "pool")?;
+                        if self.server.pool(&pool).is_some() {
+                            return Err(format!("A pool named {pool} exists already: pick it under Existing pool instead."));
+                        }
+                        changes.push(Change::AddPool { name: pool.clone(), settings: self.settings(cx)? });
+                        pool
+                    }
+                };
+                changes.push(Change::AddApp { site, path, physical_path: folder, pool });
+                Ok(changes)
+            }
+            Form::NewSite if self.pick_site => Err("Choose the site it goes into (or A new site).".into()),
             Form::NewSite => {
                 let name = Self::text(&self.name, cx);
                 self.check_name(&name, "site")?;
@@ -428,7 +552,7 @@ impl IisEdit {
 
     fn apply(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(changes) = self.review.clone() else { return };
-        let webconfig = webconfig_edit(&self.form, &self.inherits, self.exclude).map(|(p, _)| p);
+        let webconfig = self.webconfig_edit().map(|(p, _)| p);
         window.close_dialog(cx);
         let _ = self.ws.update(cx, |ws, cx| ws.iis_apply(changes, webconfig, window, cx));
     }
@@ -464,13 +588,174 @@ impl IisEdit {
         let name = Self::text(&self.name, cx);
         if !leaf.is_empty() && (name.is_empty() || self.auto_name.as_deref() == Some(name.as_str())) {
             self.name.update(cx, |s, cx| s.set_value(leaf.clone(), window, cx));
-            self.auto_name = Some(leaf);
+            self.auto_name = Some(leaf.clone());
+        }
+        // Into an existing site: `/api` from a folder named Api.
+        let path = Self::text(&self.app_path, cx);
+        let auto = format!("/{}", leaf.to_lowercase().replace(' ', "-"));
+        if !leaf.is_empty() && (path.is_empty() || self.auto_path.as_deref() == Some(path.as_str())) {
+            self.app_path.update(cx, |s, cx| s.set_value(auto.clone(), window, cx));
+            self.auto_path = Some(auto);
+            self.find_parent(cx);
         }
         self.detected = detect_runtime(dir).map(|(runtime, why)| {
             self.runtime = runtime.into();
             why
         });
         cx.notify();
+    }
+
+    /// The dialog's width: a new site or pool has a long form with wide
+    /// rows; an application in a site a few short ones, which at that width
+    /// made a wide, flat dialog.
+    fn dialog_width(&self) -> f32 {
+        // A new pool's settings (a dozen rows) need the width.
+        let pool_fields = self.review.is_none() && self.site_pool.is_none();
+        let short = match &self.form {
+            Form::NewSite if self.pick_site && self.into_site.is_none() => true,
+            Form::NewSite if self.into_site.is_some() => !pool_fields,
+            Form::NewSite => false,
+            Form::Promote { .. } => !pool_fields,
+            Form::Folder(_) | Form::Review => true,
+            Form::Pool(_) | Form::NewPool => false,
+        };
+        if short || self.review.is_some() { 540. } else { 640. }
+    }
+
+    /// New site from a folder: make a new site (`None`), or add the folder
+    /// to an existing site as an application.
+    fn set_into_site(&mut self, site: Option<String>, cx: &mut Context<Self>) {
+        self.into_site = site;
+        self.pick_site = false;
+        self.error = None;
+        if self.into_site.is_none() {
+            self.parent = None;
+            self.site_pool = None;
+            self.inherits = Ok(None);
+            self.exclude = false;
+        }
+        self.find_parent(cx);
+        cx.notify();
+    }
+
+    /// Into an existing site: the application the new one is below (from the
+    /// path typed), what it would inherit from its web.config, and its pool
+    /// as the default (as for Make application).
+    fn find_parent(&mut self, cx: &mut Context<Self>) {
+        let Some(site) = self.into_site.as_ref().and_then(|s| self.sites.iter().find(|c| c.name == *s)) else { return };
+        let path = check_app_path(&Self::text(&self.app_path, cx)).unwrap_or_else(|_| "/new".into());
+        let found = parent_app(&site.apps, &path).map(|(_, id, pool, wc)| (id.clone(), pool.clone(), wc.clone()));
+        if found == self.parent {
+            return;
+        }
+        let old_pool = self.parent.as_ref().map(|(_, pool, _)| pool.clone());
+        if self.site_pool.is_none() || self.site_pool == old_pool {
+            self.site_pool = found.as_ref().map(|(_, pool, _)| pool.clone());
+        }
+        self.inherits = read_inherits(found.as_ref().and_then(|(.., wc)| wc.as_ref()));
+        self.exclude = matches!(self.inherits, Ok(Some(_)));
+        self.parent = found;
+        cx.notify();
+    }
+
+    /// The web.config edit that goes with a new application, if any: its
+    /// parent's, wrapped so the parent keeps those sections to itself.
+    fn webconfig_edit(&self) -> Option<(PathBuf, Vec<String>)> {
+        let path = match &self.form {
+            Form::Promote { parent_web_config, .. } => parent_web_config.clone(),
+            Form::NewSite if self.into_site.is_some() => self.parent.as_ref().and_then(|(.., wc)| wc.clone()),
+            _ => None,
+        }?;
+        match &self.inherits {
+            Ok(Some(sections)) if self.exclude => Some((path, sections.clone())),
+            _ => None,
+        }
+    }
+
+    /// The parent application whose web.config would be edited (appcmd name).
+    fn edited_parent(&self) -> Option<String> {
+        match &self.form {
+            Form::Promote { parent, .. } => Some(parent.clone()),
+            Form::NewSite if self.into_site.is_some() => self.parent.as_ref().map(|(id, ..)| id.clone()),
+            _ => None,
+        }
+    }
+
+    /// A new application: what it would inherit from its parent's
+    /// web.config, with the switch that keeps it with the parent.
+    fn inherit_rows(&self, parent_web_config: Option<&PathBuf>, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        let theme = cx.theme().clone();
+        let note: AnyElement = match (&self.inherits, parent_web_config) {
+            (_, None) => div()
+                .text_xs()
+                .text_color(theme.muted_foreground)
+                .child("The parent has no web.config: nothing to inherit.")
+                .into_any_element(),
+            (Ok(None), Some(_)) => div()
+                .text_xs()
+                .text_color(theme.muted_foreground)
+                .child("The parent's web.config already keeps its settings to itself (inheritInChildApplications=\"false\").")
+                .into_any_element(),
+            (Ok(Some(sections)), Some(p)) => gpui_kit::component::switch::Switch::new("ap-exclude")
+                .checked(self.exclude)
+                .small()
+                .label(format!(
+                    "Keep the parent's <{}> out of the new application (edits {})",
+                    sections.join(">, <"),
+                    p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()
+                ))
+                .on_click(cx.listener(|this, on: &bool, _, cx| {
+                    this.exclude = *on;
+                    cx.notify();
+                }))
+                .into_any_element(),
+            (Err(e), _) => div().text_sm().text_color(theme.danger).child(e.clone()).into_any_element(),
+        };
+        let mut out = vec![note];
+        if matches!(self.inherits, Ok(Some(_))) && !self.exclude {
+            out.push(
+                div()
+                    .text_xs()
+                    .text_color(theme.warning)
+                    .child("Without it the new application inherits the parent's handlers and settings; the same entry in both gives a 500.19 error.")
+                    .into_any_element(),
+            );
+        }
+        out
+    }
+
+    /// New site from a folder: where it goes, a new site or one of the
+    /// sites there are (with where each answers, since site names are often
+    /// unhelpful).
+    fn site_picker(&self, cx: &mut Context<Self>) -> AnyElement {
+        let label = match self.into_site.as_ref().and_then(|s| self.sites.iter().find(|c| c.name == *s)) {
+            Some(c) => format!("{} — {}", c.title, c.addresses),
+            None if self.pick_site => "Choose a site…".to_string(),
+            None => "A new site".to_string(),
+        };
+        let me = cx.entity().downgrade();
+        let (sites, current, picking) = (self.sites.clone(), self.into_site.clone(), self.pick_site);
+        Button::new("iis-into-site")
+            .label(label)
+            .xsmall()
+            .dropdown_menu(move |mut menu, _, _| {
+                let m = me.clone();
+                menu = menu.item(PopupMenuItem::new("A new site").checked(current.is_none() && !picking).on_click(move |_, _, cx| {
+                    let _ = m.update(cx, |this, cx| this.set_into_site(None, cx));
+                }));
+                menu = menu.separator();
+                for c in &sites {
+                    let (m, name) = (me.clone(), c.name.clone());
+                    let text = if c.title == c.name { format!("{} — {}", c.name, c.addresses) } else { format!("{} ({}) — {}", c.title, c.name, c.addresses) };
+                    menu = menu.item(PopupMenuItem::new(text).checked(current.as_deref() == Some(c.name.as_str())).on_click(
+                        move |_, _, cx| {
+                            let _ = m.update(cx, |this, cx| this.set_into_site(Some(name.clone()), cx));
+                        },
+                    ));
+                }
+                menu
+            })
+            .into_any_element()
     }
 
     /// Which pool: the parent's (a new application), a new one with a name,
@@ -544,7 +829,7 @@ impl IisEdit {
         let mut out = Vec::new();
         // Wrapping the parent's web.config keeps its WebDAV removal from the
         // new application too.
-        if let (Some((path, _)), Form::Promote { .. }) = (webconfig_edit(&self.form, &self.inherits, self.exclude), &self.form)
+        if let Some((path, _)) = self.webconfig_edit()
             && std::fs::read_to_string(&path).is_ok_and(|t| np_formats::webconfig::webdav_removed(&t))
         {
             out.push(
@@ -584,15 +869,19 @@ impl IisEdit {
                 {
                     out.push("AlwaysRunning keeps a worker process (and its memory) alive even when no one uses the site.".into())
                 }
-                Change::PhysicalPath { path, .. } | Change::AddSite { physical_path: path, .. }
+                Change::PhysicalPath { path, .. } | Change::AddSite { physical_path: path, .. } | Change::AddApp { physical_path: path, .. }
                     if !self.demo && !Path::new(path).is_dir() =>
                 {
                     out.push(format!("{path} does not exist yet: the site serves errors until it does."))
                 }
-                Change::AddSite { physical_path, .. } if !served_from(&self.server, physical_path).is_empty() => out.push(format!(
-                    "{physical_path} is already served by {}: both would share its files and web.config.",
-                    served_from(&self.server, physical_path).join(", ")
-                )),
+                Change::AddSite { physical_path, .. } | Change::AddApp { physical_path, .. }
+                    if !served_from(&self.server, physical_path).is_empty() =>
+                {
+                    out.push(format!(
+                        "{physical_path} is already served by {}: both would share its files and web.config.",
+                        served_from(&self.server, physical_path).join(", ")
+                    ))
+                }
                 _ => {}
             }
         }
@@ -615,11 +904,11 @@ impl Render for IisEdit {
 
         if let Some(changes) = self.review.clone() {
             // ----- Review -----
-            let edit = webconfig_edit(&self.form, &self.inherits, self.exclude);
+            let edit = self.webconfig_edit();
             let mut restarts: BTreeSet<String> = changes.iter().flat_map(|c| c.restarts(&self.server)).collect();
-            if let (Some(_), Form::Promote { parent, .. }) = (&edit, &self.form) {
+            if let (Some(_), Some(parent)) = (&edit, self.edited_parent()) {
                 // Saving its web.config restarts the parent application.
-                if let Some(a) = self.server.app_by_id(parent) {
+                if let Some(a) = self.server.app_by_id(&parent) {
                     restarts.insert(a.display_name());
                 }
             }
@@ -854,12 +1143,16 @@ impl Render for IisEdit {
                     .child(pool_fields(self, cx));
             }
             Form::NewSite => {
-                let picker = self.pool_picker(None, cx);
+                let into = self.into_site.as_ref().and_then(|s| self.sites.iter().find(|c| c.name == *s)).cloned();
+                let picker = self.pool_picker(if into.is_some() { self.parent.as_ref().map(|(_, pool, _)| pool.clone()) } else { None }, cx);
                 let detected = self.detected;
                 body = body
-                    .child(div().text_xs().text_color(theme.muted_foreground).child(
-                        "Pick the folder with the published site: the name and the pool's .NET runtime are filled in from it, and a pool is made for it unless you pick an existing one.",
-                    ))
+                    .child(div().text_xs().text_color(theme.muted_foreground).child(if into.is_some() || self.pick_site {
+                        "Pick the folder with the published application: it is added to the site below the path you give, and the pool's .NET runtime is filled in from it."
+                    } else {
+                        "Pick the folder with the published site: the name and the pool's .NET runtime are filled in from it, and a pool is made for it unless you pick an existing one."
+                    }))
+                    .child(row("Put it in", h_flex().child(self.site_picker(cx)).into_any_element()))
                     .child(row(
                         "Folder",
                         h_flex()
@@ -896,40 +1189,72 @@ impl Render for IisEdit {
                                     .text_xs()
                                     .text_color(theme.warning)
                                     .child(format!(
-                                        "Already served by {}: two sites on one folder share its files and web.config. Usually you want a copy per site.",
+                                        "Already served by {}: both would share its files and web.config. Usually you want a copy each.",
                                         served.join(", ")
                                     ))
                                     .into_any_element(),
                             )
                         })
-                    })
-                    .child(row("Site name", div().w(px(280.)).child(Input::new(&self.name).small()).into_any_element()))
-                    .children({
-                        let name = Self::text(&self.name, cx);
-                        self.server.site(&name).is_some().then(|| {
-                            row(
-                                "",
-                                div()
-                                    .text_xs()
-                                    .text_color(theme.danger)
-                                    .child(format!("There is already a site named {name}: choose another name."))
+                    });
+                match into {
+                    Some(site) => {
+                        let path = check_app_path(&Self::text(&self.app_path, cx));
+                        let address = path.as_ref().ok().and_then(|p| {
+                            let s = self.server.site(&site.name)?;
+                            crate::iis_sites::address(Some(s), p)
+                        });
+                        let taken = path.as_ref().ok().and_then(|p| self.server.path_taken(&site.name, p).map(|w| format!("{}{p} is already {w}: choose another path.", site.name)));
+                        let parent_wc = self.parent.as_ref().and_then(|(.., wc)| wc.clone());
+                        let below = self.parent.as_ref().map(|(id, ..)| id.clone());
+                        body = body
+                            .child(row(
+                                "Path",
+                                h_flex()
+                                    .gap_2()
+                                    .child(div().w(px(200.)).child(Input::new(&self.app_path).small()))
+                                    .children(address.map(|a| div().text_xs().text_color(theme.muted_foreground).child(format!("answers at {a}"))))
                                     .into_any_element(),
-                            )
-                        })
-                    })
-                    .child(row(
-                        "http port",
-                        div().w(px(120.)).child(Input::new(&self.port).small()).into_any_element(),
-                    ))
-                    .child(row(
-                        "Host name",
-                        div().w(px(320.)).child(Input::new(&self.host).small()).into_any_element(),
-                    ))
-                    .child(div().text_xs().text_color(theme.muted_foreground).child(
-                        "The host name is what people type in the browser, e.g. api.contoso.com. IIS only answers requests for that name, so it must point to this server (a DNS record, or the hosts file for testing). Leave it empty to answer every name on this port. https needs a certificate: add that binding in IIS Manager afterwards.",
-                    ))
-                    .child(row("Application pool", picker))
-                    .when(self.site_pool.is_none(), |el| el.child(pool_fields(self, cx)));
+                            ))
+                            .children(taken.map(|t| row("", div().text_xs().text_color(theme.danger).child(t).into_any_element())))
+                            .children(below.filter(|b| !b.ends_with('/')).map(|b| {
+                                row("", div().text_xs().text_color(theme.muted_foreground).child(format!("Below the application {b}.")).into_any_element())
+                            }))
+                            .child(row("Application pool", picker))
+                            .when(self.site_pool.is_none(), |el| el.child(pool_fields(self, cx)))
+                            .children(self.inherit_rows(parent_wc.as_ref(), cx));
+                    }
+                    None if self.pick_site => {}
+                    None => {
+                        body = body
+                            .child(row("Site name", div().w(px(280.)).child(Input::new(&self.name).small()).into_any_element()))
+                            .children({
+                                let name = Self::text(&self.name, cx);
+                                self.server.site(&name).is_some().then(|| {
+                                    row(
+                                        "",
+                                        div()
+                                            .text_xs()
+                                            .text_color(theme.danger)
+                                            .child(format!("There is already a site named {name}: choose another name."))
+                                            .into_any_element(),
+                                    )
+                                })
+                            })
+                            .child(row(
+                                "http port",
+                                div().w(px(120.)).child(Input::new(&self.port).small()).into_any_element(),
+                            ))
+                            .child(row(
+                                "Host name",
+                                div().w(px(320.)).child(Input::new(&self.host).small()).into_any_element(),
+                            ))
+                            .child(div().text_xs().text_color(theme.muted_foreground).child(
+                                "The host name is what people type in the browser, e.g. api.contoso.com. IIS only answers requests for that name, so it must point to this server (a DNS record, or the hosts file for testing). Leave it empty to answer every name on this port. https needs a certificate: add that binding in IIS Manager afterwards.",
+                            ))
+                            .child(row("Application pool", picker))
+                            .when(self.site_pool.is_none(), |el| el.child(pool_fields(self, cx)));
+                    }
+                }
             }
             Form::Folder(app) => {
                 body = body
@@ -955,32 +1280,6 @@ impl Render for IisEdit {
             Form::Promote { site, path, physical_path, parent, parent_web_config } => {
                 let parent_pool = self.server.app_by_id(&parent).map(|a| a.pool.clone());
                 let pools = self.pool_picker(parent_pool, cx);
-                let inherit_note: AnyElement = match (&self.inherits, &parent_web_config) {
-                    (_, None) => div()
-                        .text_xs()
-                        .text_color(theme.muted_foreground)
-                        .child("The parent has no web.config: nothing to inherit.")
-                        .into_any_element(),
-                    (Ok(None), Some(_)) => div()
-                        .text_xs()
-                        .text_color(theme.muted_foreground)
-                        .child("The parent's web.config already keeps its settings to itself (inheritInChildApplications=\"false\").")
-                        .into_any_element(),
-                    (Ok(Some(sections)), Some(p)) => gpui_kit::component::switch::Switch::new("ap-exclude")
-                        .checked(self.exclude)
-                        .small()
-                        .label(format!(
-                            "Keep the parent's <{}> out of the new application (edits {})",
-                            sections.join(">, <"),
-                            p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()
-                        ))
-                        .on_click(cx.listener(|this, on: &bool, _, cx| {
-                            this.exclude = *on;
-                            cx.notify();
-                        }))
-                        .into_any_element(),
-                    (Err(e), _) => div().text_sm().text_color(theme.danger).child(e.clone()).into_any_element(),
-                };
                 body = body
                     .child(row("Application", div().text_sm().child(format!("{site}{path}")).into_any_element()))
                     .child(row(
@@ -993,12 +1292,7 @@ impl Render for IisEdit {
                     ))
                     .child(row("Application pool", pools))
                     .when(self.site_pool.is_none(), |el| el.child(pool_fields(self, cx)))
-                    .child(inherit_note)
-                    .when(matches!(self.inherits, Ok(Some(_))) && !self.exclude, |el| {
-                        el.child(div().text_xs().text_color(theme.warning).child(
-                            "Without it the new application inherits the parent's handlers and settings; the same entry in both gives a 500.19 error.",
-                        ))
-                    });
+                    .children(self.inherit_rows(parent_web_config.as_ref(), cx));
             }
             Form::Review => {}
         }
@@ -1023,21 +1317,69 @@ impl Render for IisEdit {
 impl Workspace {
     /// Open the change dialog on the IIS tab.
     pub(crate) fn iis_edit(&mut self, form: Form, review: Option<Vec<Change>>, window: &mut Window, cx: &mut Context<Self>) {
+        self.iis_edit_into(form, review, None, window, cx);
+    }
+
+    /// Open the change dialog; for a published folder, already pointed at
+    /// the existing site `into` (`None`: a new site; `Some("")`: a site the
+    /// person still has to choose).
+    pub(crate) fn iis_edit_into(
+        &mut self,
+        form: Form,
+        review: Option<Vec<Change>>,
+        into: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let Some(v) = self.iis_view_mut() else { return };
         let Some(server) = v.server.clone() else { return };
         let (elevated, demo) = (v.elevated, v.source.is_demo());
+        // The sites a folder can go into, with their applications' web.config
+        // (for what a new application inherits) and their friendly names.
+        let mut sites: Vec<SiteChoice> = server
+            .sites
+            .iter()
+            .map(|site| SiteChoice {
+                name: site.name.clone(),
+                title: site.name.clone(),
+                addresses: site_addresses(site),
+                apps: server
+                    .apps
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, a)| a.site == site.name)
+                    .map(|(i, a)| (a.path.clone(), a.appcmd_id(), a.pool.clone(), v.files.get(i).and_then(|f| f.web_config.clone())))
+                    .collect(),
+            })
+            .collect();
+        for c in &mut sites {
+            c.title = self.site_title(&c.name);
+        }
+        sites.sort_by_key(|c| c.title.to_lowercase());
         let title = match &form {
             Form::Pool(p) => format!("Pool settings: {p}"),
             Form::NewPool => "New application pool".into(),
-            Form::NewSite => "New site from a folder".into(),
+            Form::NewSite => "Add a published folder".into(),
             Form::Folder(a) => format!("Folder: {}", a.trim_end_matches('/')),
             Form::Promote { path, .. } => format!("Make application: {path}"),
             Form::Review => "Change IIS".into(),
         };
         let ws = cx.entity().downgrade();
-        let edit = cx.new(|cx| IisEdit::new(ws, server, elevated, demo, form, review, window, cx));
+        let edit = cx.new(|cx| {
+            let mut e = IisEdit::new(ws, server, elevated, demo, form, review, sites, window, cx);
+            match into {
+                // `Some("")`: an application in a site still to be chosen.
+                Some(s) if s.is_empty() => e.pick_site = true,
+                Some(s) => e.set_into_site(Some(s), cx),
+                None => {}
+            }
+            e
+        });
         PROBE_EDIT.with(|p| *p.borrow_mut() = Some(edit.downgrade()));
-        window.open_dialog(cx, move |dialog, _, _| dialog.title(title.clone()).w(px(640.)).child(edit.clone()));
+        window.open_dialog(cx, move |dialog, _, cx| {
+            let w = edit.read(cx).dialog_width();
+            dialog.title(title.clone()).w(px(w)).child(edit.clone())
+        });
     }
 
     /// Review these changes (never sleep, move an application, preload).
@@ -1062,8 +1404,13 @@ impl Workspace {
         match what.split_once(':').unwrap_or((what, "")) {
             ("settings", _) => self.iis_edit(Form::Pool(pool.to_string()), None, window, cx),
             ("newpool", _) => self.iis_edit(Form::NewPool, None, window, cx),
-            ("newsite", folder) => {
-                self.iis_edit(Form::NewSite, None, window, cx);
+            ("newsite", arg) => {
+                // `newsite:<folder>@<site>`: into that existing site.
+                let (folder, into) = match arg.rsplit_once('@') {
+                    Some((f, site)) => (f, Some(site.to_string())),
+                    None => (arg, None),
+                };
+                self.iis_edit_into(Form::NewSite, None, into, window, cx);
                 // `newsite:<folder>`: as if chosen with Browse….
                 if !folder.is_empty()
                     && let Some(edit) = PROBE_EDIT.with(|p| p.borrow().clone()).and_then(|w| w.upgrade())
@@ -1159,7 +1506,46 @@ pub(crate) fn probe_review(cx: &mut App) {
 
 #[cfg(test)]
 mod tests {
-    use super::check_host;
+    use std::path::PathBuf;
+
+    use super::{binding_label, check_app_path, check_host, parent_app};
+
+    #[test]
+    fn application_paths_are_checked() {
+        assert_eq!(check_app_path("api").unwrap(), "/api");
+        assert_eq!(check_app_path(" /api/v2/ ").unwrap(), "/api/v2");
+        assert!(check_app_path("").is_err());
+        assert!(check_app_path("/").is_err());
+        assert!(check_app_path("/a//b").is_err());
+        assert!(check_app_path("/../x").is_err());
+        assert!(check_app_path(r"\api").is_err());
+        assert!(check_app_path("/api?x").is_err());
+    }
+
+    #[test]
+    fn a_new_application_goes_below_the_deepest_one_above_it() {
+        let app = |p: &str| (p.to_string(), format!("Shop{p}"), "ShopPool".to_string(), None::<PathBuf>);
+        let apps = vec![app("/"), app("/api"), app("/api-old")];
+        assert_eq!(parent_app(&apps, "/tools").unwrap().0, "/");
+        assert_eq!(parent_app(&apps, "/api/v2").unwrap().0, "/api");
+        assert_eq!(parent_app(&apps, "/API/v2").unwrap().0, "/api", "paths are compared without case");
+        assert_eq!(parent_app(&apps, "/api-old2").unwrap().0, "/", "a name starting the same is not a parent");
+        assert!(parent_app(&[], "/x").is_none());
+    }
+
+    #[test]
+    fn bindings_read_as_addresses() {
+        let b = |protocol: &str, port: &str, host: &str| np_iis_manager::Binding {
+            protocol: protocol.into(),
+            ip: "*".into(),
+            port: port.into(),
+            host: host.into(),
+        };
+        assert_eq!(binding_label(&b("https", "443", "Api.Contoso.com")), "api.contoso.com");
+        assert_eq!(binding_label(&b("http", "80", "")), "any name :80");
+        assert_eq!(binding_label(&b("http", "8080", "")), "any name :8080");
+        assert_eq!(binding_label(&b("https", "8443", "api.contoso.com")), "api.contoso.com:8443");
+    }
 
     #[test]
     fn host_names_are_checked() {
